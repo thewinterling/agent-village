@@ -252,7 +252,7 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 509 tests
+.venv/bin/pytest          # 514 tests
 cd web && npx vitest run  # 116 tests
 ```
 

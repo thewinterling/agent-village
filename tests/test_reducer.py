@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from agent_village.adapters import parse_spool_line
-from agent_village.models import AgentState, EventKind, Source, VillageEvent, World
+from agent_village.models import AgentState, EventKind, Group, Source, VillageEvent, World
 from agent_village.reducer import ReducerConfig, apply, tick
 from conftest import at, claude_line, cursor_line
 
@@ -94,6 +94,14 @@ class TestWaiting:
             claude_line("PreToolUse", at(9), tool_name="Bash", tool_use_id="t1"),
         )
         assert only(world).state is AgentState.WORKING
+
+    def test_a_session_nobody_has_used_yet_has_nothing_to_read(self):
+        world = play(
+            claude_line("SessionStart", at(0), source="startup", pid=4242),
+            claude_line("Notification", at(60), notification_type="idle_prompt"),
+        )
+        assert only(world).unread is False
+        assert [group for _, group in world.listed()] == [Group.IDLE]
 
     def test_idle_prompt_goes_to_the_cafe_not_the_bench(self):
         """Deviation from plan 0077 section 3.1, documented in the reducer module docstring."""

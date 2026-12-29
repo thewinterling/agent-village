@@ -313,6 +313,19 @@ class TestKeptSessions:
         village = self.started(config)
         assert {sid: a.state for sid, a in village.world.agents.items()} == {"ancient": AgentState.SLEEPING}
 
+    def test_the_tokens_of_an_automated_run_are_counted_once(self, projects, config):
+        usage = {"input_tokens": 1000, "output_tokens": 100}
+        reply = {"type": "assistant", "sessionId": "script", "timestamp": at(5).isoformat()}
+        reply["message"] = {"id": "m1", "model": "claude-opus-5-6", "content": [], "usage": usage}
+        with conversation(projects, "script", entrypoint="sdk-cli").open("a") as transcript:
+            transcript.write(json.dumps(reply) + "\n")
+
+        for start in (1, 2, 3):
+            village = self.started(config)
+            village.poll_once(at(start * 60))
+            assert sum(b["in"] for b in village.usage(at(start * 60))["buckets"]) == 1000, f"after start {start}"
+            village.store.close()
+
     def test_it_was_last_active_when_somebody_last_said_something(self, projects, config):
         conversation(projects, "s1")  # written just now, about something said long ago
         assert self.started(config).world.agents["s1"].last_event_at == at(0)
@@ -498,6 +511,42 @@ class TestConfigurability:
 
 
 class TestRestart:
+    @pytest.mark.parametrize(
+        ("status", "state", "group"),
+        [
+            ("waiting", AgentState.WAITING, "needs_you"),
+            ("busy", AgentState.WORKING, "working"),
+            ("idle", AgentState.DONE, "needs_you"),
+        ],
+    )
+    def test_a_running_session_is_picked_up_as_it_is(self, tmp_path, monkeypatch, status, state, group):
+        """Its hooks may have said so before the restart, and stay silent until you answer."""
+        monkeypatch.setattr("agent_village.transcript.CLAUDE_PROJECTS", tmp_path / "projects")
+        conversation(tmp_path / "projects" / "-work-shop", "s1")
+        sessions, proc = tmp_path / "sessions", tmp_path / "proc"
+        sessions.mkdir()
+        (proc / "71").mkdir(parents=True)
+        (proc / "71" / "comm").write_text("claude\n")
+        record = {"pid": 71, "sessionId": "s1", "status": status, "statusUpdatedAt": at(30).timestamp() * 1000}
+        (sessions / "71.json").write_text(json.dumps(record))
+        config = VillageConfig(
+            spool_dir=tmp_path / "spool",
+            db_path=tmp_path / "history.sqlite3",
+            reaper=ReaperConfig(proc_root=proc),
+            control=ControlConfig(proc_root=proc, sessions_dir=sessions),
+        )
+        village = Village(config)
+        village.store.set_unread("s1", (AgentState.DONE, None))  # from the turn before this one
+        village = Village(config)
+        village.backfill()
+        village.poll_once(at(60))
+        [agent] = village.snapshot(at(60))["agents"]
+        assert (agent["state"], agent["group"]) == (state, group)
+        assert agent["unread"] is (status == "idle"), "you have prompted it since, unless it is idle"
+        if status == "waiting":
+            with pytest.raises(Refused, match="waiting for an answer"):
+                village.prompt_agent("s1", "carry on")
+
     def test_a_session_still_running_gets_its_process_back(self, tmp_path, monkeypatch):
         """Hooks report the pid, but only on the next event. Until then it could not be typed at."""
         sessions, proc = tmp_path / "sessions", tmp_path / "proc"

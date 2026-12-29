@@ -313,8 +313,9 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
 
         case EventKind.COMPLETED:
             # Arrives a minute after the turn ended. Only news if we missed that: otherwise it
-            # would hide a failure, or mark something unread that you have read since.
-            if agent.state not in _FINISHED:
+            # would hide a failure, or mark something unread that you have read since. A new
+            # session gets one too, with nothing in it to read.
+            if agent.state not in _FINISHED and agent.state is not AgentState.SPAWNING:
                 agent = _finish(agent, AgentState.DONE, ts)
 
         case EventKind.TURN_END:

@@ -161,12 +161,16 @@ class Village:
         even though a dozen agents are still running.
         """
         events: list[VillageEvent] = []
+        automated: list[VillageEvent] = []
         within = self.config.backfill_within
 
         # shortcut: reads every transcript in full before the daemon answers, about 7 s for 150 of
         # them. Move it to a thread that fills in the old ones if a restart takes too long.
         for path in recent_claude_transcripts(within):
             if is_automated(path):
+                # Not kept, but what it spent counts. Read here so that enrichment does not start over.
+                spent, self._enrich_offsets[path] = read_claude_enrichment(path, 0)
+                automated.extend(spent)
                 continue
             summary = summarise_claude(path)
             if summary and summary.session_id:
@@ -193,7 +197,8 @@ class Village:
                 self.world = self.world.with_agent(close(agent, agent.last_event_at, None))
         self._restore_custom_titles()
         self._restore_unread()
-        self._record_backfilled_usage(events)
+        self._take_reported_status()
+        self._record_backfilled_usage([*events, *automated])
         # Every recent transcript became an agent above, those of dismissed sessions included.
         self._departed = dict.fromkeys(self.store.departed() if self.store else ())
         for session_id in self._departed:
@@ -221,6 +226,18 @@ class Village:
         for session_id, (state, reason) in self._unread.items():
             if agent := self.world.agents.get(session_id):
                 self.world = self.world.with_agent(replace(agent, state=state, waiting_reason=reason, unread=True))
+
+    def _take_reported_status(self) -> None:
+        """Pick up running sessions as they are. The hook that said so may have fired before the restart.
+
+        One that waits stays silent until you answer it, and must not be typed at before that.
+        """
+        reported = reported_status(self.config.control)
+        for session_id in running_sessions(self.config.control):
+            status, since = reported.get(session_id, (None, None))
+            state = {"waiting": AgentState.WAITING, "busy": AgentState.WORKING}.get(status)
+            if state and (agent := self.world.agents.get(session_id)):
+                self.world = self.world.with_agent(replace(agent, state=state, state_since=since, unread=False))
 
     def _sync_unread(self) -> None:
         """Write unread changes through to the store. Sessions not in the village keep their row."""
