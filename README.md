@@ -1,6 +1,6 @@
 # Agent Village
 
-A Sims-style overview of every Claude Code and Cursor agent running on this machine.
+A Sims-style overview of every Claude Code, opencode and Cursor agent running on this machine.
 
 Each agent is an avatar in an isometric 3D village. Where it stands tells you what it is doing:
 
@@ -18,15 +18,15 @@ Every view sorts agents into the same groups: **Needs you** (waiting, or finishe
 still unread), **Working**, **Idle** and **Sleeping**. The last active one is on top of its group.
 Opening an agent in any view marks it read in all of them. Subagents are folded into their parent.
 
-A Claude session stays for as long as Claude Code keeps its transcript. Closing it only puts it to
-sleep, and `agent-top` can resume it.
+A Claude or opencode session stays for as long as its program keeps it saved. Closing it only puts it
+to sleep, and `agent-top` can resume it.
 
 Hover an avatar for a summary card; click for the full drawer (the agent's terminal, recent
-tools, token spend, and a `claude --resume` command you can copy).
+tools, token spend, and the command that resumes it, ready to copy).
 
-The terminal is exactly what Claude Code printed: for a Claude session running in tmux it is read
+The terminal is exactly what the agent printed: for a session running in tmux it is read
 straight off the pane (`tmux capture-pane`, last 3000 lines, colours kept). Everything else -
-Cursor agents, sessions outside tmux, closed ones - is rebuilt from the transcript in Claude
+Cursor agents, sessions outside tmux, closed ones - is rebuilt from what was saved, in Claude
 Code's layout: `❯` prompts, `●` replies and tool calls, `⎿` results cut to three lines.
 
 ## Running it
@@ -40,8 +40,7 @@ cd web && npm install && npm run build && cd ..
 `villaged` binds to loopback and should stay that way: the event stream carries prompt text and
 file paths out of your work repos.
 
-On start it backfills every saved Claude session and the last 12 hours of Cursor agents from their
-transcript files, so the village is populated before any hook has fired. That takes a few seconds.
+On start it backfills every saved Claude and opencode session and the last 12 hours of Cursor agents, so the village is populated before any hook has fired. That takes a few seconds.
 `--backfill-hours` limits how far back it looks, and 0 turns it off.
 
 ### From the terminal
@@ -62,22 +61,22 @@ actions:
 | `alt+a`            | Open the next agent that needs you.                                             |
 | `alt+/`            | Find any session by name, repo or account, closed and dismissed ones included.  |
 | `alt+→`, `alt+←`   | Open the chat, go back to the list.                                             |
-| `alt+n`            | New Claude session. Asks for a folder, `tab` completes it, `↑↓` go through     |
-|                    | recent ones. Opens the chat.                                                    |
-|                    | `alt+→` on the list's last row does the same.                                   |
-| `alt+r`            | Rename, in Claude Code too when it is idle.                                     |
+| `alt+n`            | New session, of the same kind as the selected one. Asks for a folder, `tab`     |
+|                    | completes it, `↑↓` go through recent ones. Opens the chat.                      |
+|                    | `alt+→` on one of the list's last rows does the same for Claude or opencode.    |
+| `alt+r`            | Rename, in opencode too, and in Claude Code when it is idle.                    |
 | `alt+s`, `alt+d`   | Stop, dismiss. Both ask first, and only `y` goes ahead.                         |
 | `alt+z`, `alt+e`   | Show all sleeping sessions, the selected agent's subagents.                     |
 | `alt+m`            | Mute the bell.                                                                  |
 | `alt+u`            | Show or hide the token usage chart, hidden by default.                          |
 | `alt+q`            | Quit.                                                                           |
 
-The chat of a Claude session in tmux is its own terminal, live: you type into Claude's own prompt,
+The chat of a session in tmux is its own terminal, live: you type into the agent's own prompt,
 and every key without `alt` works as it does there, from `shift+tab` and `/` menus to permission
-dialogs and pastes. That includes `esc` and `ctrl-c`, which interrupt Claude. There are three
+dialogs and pastes. That includes `esc` and `ctrl-c`, which interrupt it. There are three
 exceptions: `←` at an empty prompt does nothing, where Claude would move the session to the
 background. `PgUp`/`PgDn` scroll, until you type something. `ctrl-z` is ignored, since it would
-leave a shell in front that runs whatever is typed next. Other `alt` keys go to Claude as well.
+leave a shell in front that runs whatever is typed next. Other `alt` keys go to the agent as well.
 
 A session that runs in the background (`claude --bg`, or `←` in Claude) works the same. It has no pane,
 so `agent-top` opens a hidden one with `claude attach` for as long as its chat is open. `alt+s` leaves
@@ -85,7 +84,7 @@ it alone: its process is a service shared by all background sessions. `claude st
 
 An open chat has the window to itself. In a window of 140 columns or more the details are next to
 the list instead of under it, and faded while you are in the list. While a session is open and you
-are not looking at its own window, that window is resized to fit, so Claude draws for the size you
+are not looking at its own window, that window is resized to fit, so the agent draws for the size you
 see. It gets its size back when you leave.
 
 The terminal bell rings once when an agent starts needing you. If its chat is open, it only rings
@@ -97,7 +96,7 @@ tmux window of its own. The list shows as many of them as fit, newest first.
 Other sessions are read only, with the reason in the title. `↑↓`, `PgUp`/`PgDn` and `Home`/`End`
 scroll them.
 
-A new session runs in a tmux window of its own, which closes when Claude exits. Sessions that never
+A new session runs in a tmux window of its own, which closes when the agent exits. Sessions that never
 got a prompt and have no process left are not listed. A narrow window drops the less important
 columns to keep the names readable.
 
@@ -128,7 +127,9 @@ whether a session is finished or waiting for you - both look like a file that st
 ```
 
 The installer merges into `~/.claude/settings.json` and `~/.cursor/hooks.json`, keeping whatever
-is already there, and copies both files to `~/.agent-village/config-backups/` first.
+is already there, and copies both files to `~/.agent-village/config-backups/` first. For opencode it
+links `hooks/opencode` into `~/.config/opencode/plugins/` and changes no file of yours. `--skip-claude`,
+`--skip-cursor` and `--skip-opencode` leave one out.
 
 **It registers on observational events only.** Cursor's `beforeShellExecution`,
 `beforeMCPExecution`, `beforeReadFile`, `beforeTabFileRead`, `subagentStart` and `preToolUse` are
@@ -136,7 +137,20 @@ is already there, and copies both files to `~/.agent-village/config-backups/` fi
 village registers on none of them, and `hookinstall.py` raises if anyone adds one to the list.
 
 Hooks apply to sessions started after the install. Restart Cursor and any running `claude` to
-pick them up.
+pick them up. For opencode, run `opencode service stop` and open it again.
+
+### opencode
+
+Version 2 is supported, checked with 2.7.0. All its sessions run in one background server and a
+terminal is only a window onto it, which shows in three places:
+
+- A turn goes on when you close its terminal. The session stays in **Working** until it is over.
+- With several tabs in one terminal, you can type into the one it shows. The others keep working. Once
+  done they have no terminal, and `enter` in `agent-top` opens one.
+- **Stop** ends the turn and closes the terminal. The server and your other sessions go on.
+
+Sessions you archive or delete in opencode leave the village. Those of `opencode mini` are shown, but
+cannot be typed into, because it loads no terminal plugin.
 
 ## Prompting agents
 
@@ -148,13 +162,14 @@ A prompt is typed into the agent's tmux pane. It is refused while the agent is `
 The drawer has two buttons, and they do very different things.
 
 **Stop** sends the agent's process a `SIGINT` - the same Ctrl-C you would type yourself, so the
-transcript is flushed and the session stays resumable with the `claude --resume` line shown
-just above the button. **Claude CLI only.** A Cursor agent's recorded pid is the shared editor
+transcript is flushed and the session stays resumable with the command shown just above the
+button. An opencode turn runs in its server, so that is asked to end it first, along with those of
+its subagents. A Cursor agent's recorded pid is the shared editor
 process, so the button is greyed out there with the reason spelled out. Subagents are refused
 too: they share their parent's process.
 
 Immediately before signalling, the daemon reads `/proc/<pid>/comm` and refuses unless it says
-`claude`. Pids get recycled, and a stale one could be anything by then.
+`claude` or `opencode`. Pids get recycled, and a stale one could be anything by then.
 
 **Dismiss** retires the avatar and touches nothing outside the village. It is the safe one, and
 the only action available on a Cursor agent. The row leaves `agent-top` at once and stays away, also
@@ -190,6 +205,9 @@ agent  ->  hooks/village-emit.sh  ->  ~/.agent-village/spool/*.json
                               WebSocket  ->  three.js village
 ```
 
+In opencode a plugin (`hooks/opencode`) writes the same files. Its saved sessions are read from
+opencode's own database, never written to.
+
 `village-emit.sh` runs inside the live agent loop, so it is deliberately dull: it always exits 0,
 always prints `{"continue": true}`, writes one file per event under a temp name and `mv`s it into
 place so the daemon never reads a half-written event. If the disk is full or the spool is
@@ -215,9 +233,10 @@ A session goes by the name Claude Code gave it, exactly as it is there. A name y
 village comes before that, until you `/rename` it in Claude Code. `alt+r` in `agent-top` does both:
 it also types `/rename` into the session's terminal, but only while Claude is idle and its prompt is
 empty. Otherwise the name changes in the village alone, and a note says so. Renaming in the browser
-never reaches Claude Code.
+never reaches Claude Code. An opencode session takes its name from opencode the same way, and `alt+r`
+renames it there at any time.
 
-A third of sessions never get a name. While one of those is active, the daemon asks Haiku for a
+A third of Claude sessions never get a name. While one of those is active, the daemon asks Haiku for a
 3-6 word title from its latest five prompts whenever a new one arrives, at most once every half
 hour per session. The call goes through the `claude` CLI in print mode, with hooks, tools and
 settings files off and nothing saved, so it never shows up as an agent of its own. The name is
@@ -236,10 +255,12 @@ inferred one gets `?`.
 
 | Path                            | What                                                       |
 | ------------------------------- | ---------------------------------------------------------- |
-| `hooks/village-emit.sh`         | The only code that runs inside an agent loop.              |
-| `src/agent_village/adapters.py` | Claude and Cursor hook payloads -> one normalised event.    |
+| `hooks/village-emit.sh`         | The only code that runs inside a Claude or Cursor agent's loop. |
+| `hooks/opencode/`               | The plugin that does its job in opencode, and says which terminal shows which session. |
+| `src/agent_village/adapters.py` | Claude, opencode and Cursor payloads -> one normalised event. |
 | `src/agent_village/reducer.py`  | The state machine. Pure.                                   |
 | `src/agent_village/transcript.py` | Backfill, enrichment (titles, token counts, MR links), and the chat rebuilt from a transcript. |
+| `src/agent_village/opencode.py` | The same for opencode, from its database.                  |
 | `src/agent_village/screen.py`   | Terminal output as styled spans, the shape both front ends draw. |
 | `src/agent_village/daemon.py`   | Spool tailer, reaper, snapshot.                            |
 | `src/agent_village/titling.py` | Live session titles from Haiku, off the poll loop.         |
@@ -252,8 +273,8 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 514 tests
-cd web && npx vitest run  # 116 tests
+.venv/bin/pytest          # 618 tests
+cd web && npx vitest run  # 131 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs both suites plus the web build, the pre-commit hooks

@@ -2,7 +2,7 @@
 
 Status: resolved
 
-Terms are defined in `GLOSSARY.md`.
+Terms are defined in `GLOSSARY.md`. opencode sessions follow the same rules, see `specs/opencode/spec.md` for where they differ.
 
 ## Goal
 

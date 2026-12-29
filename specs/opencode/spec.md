@@ -22,9 +22,9 @@ An opencode session is a full member of the village. All three views show it nex
 
 opencode runs all sessions in one background server, and a terminal is only a window onto it. Three things follow.
 
-- **A session has a terminal while one shows it.** A terminal with several tabs shows one session, and only that one can be typed into. The others keep working, and are idle without a terminal afterwards. After an hour they sleep, like a closed session, and `enter` opens them again.
+- **A session has a terminal while one shows it.** A terminal with several tabs shows one session, and only that one can be typed into. The others keep working, and are idle without a terminal afterwards. They sleep once their terminal closes, or after an hour, and `enter` opens them again.
 - **Closing the terminal does not end a turn.** The session stays in Working or Needs you until the turn is over.
-- **Stop** ends the turn, those of its subagents too, and closes the terminal if there is one. The server goes on, since your other sessions run in it.
+- **Stop** ends the turn, those of its subagents first, and closes the terminal if there is one. The server goes on, since your other sessions run in it.
 
 ## Out of scope
 
@@ -41,4 +41,5 @@ Checked on 2026-12-30 with opencode 2.7.0, driven in a real tmux against a fake 
 - A session's turn goes on in the server after its terminal is closed.
 - The server loads a plugin once per project folder, and every copy hears the events of all folders.
 - `opencode --session <id>` opens a session from any folder, also one that another terminal shows.
+- A subagent that ends, also by an interrupt, wakes the session that started it. So the subagents are ended first and their parent last, even when it was idle.
 - Text typed while a permission prompt is open goes to the prompt, and `enter` takes "Allow once". The daemon refuses to type then, as it does for Claude.

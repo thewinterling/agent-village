@@ -15,11 +15,11 @@ An agent started by another agent, which takes its instructions from that parent
 _Avoid_: Child session, worker
 
 **Session**:
-The resumable conversation behind an agent. It outlives the agent's process and exists until Claude Code deletes it.
+The resumable conversation behind an agent. It outlives the agent's process and exists until the program it belongs to, such as Claude Code or opencode, deletes it.
 _Avoid_: Agent, chat
 
 **Account**:
-The Claude login a session runs under, shown by your own name for it, such as work or private.
+The Claude login a Claude session runs under, shown by your own name for it, such as work or private.
 _Avoid_: Subscription, organization, user
 
 **Avatar**:
@@ -79,5 +79,5 @@ Hide an agent from every view without touching its process or session. Search st
 _Avoid_: Dismiss avatar, close, kill
 
 **Stop**:
-Interrupt the agent's process. The session stays resumable.
+End what the agent is doing and close it. The session stays resumable.
 _Avoid_: Kill, dismiss

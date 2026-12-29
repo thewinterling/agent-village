@@ -1,6 +1,6 @@
 # Plan: opencode next to Claude Code
 
-**Status:** in progress
+**Status:** implemented
 **Date:** 2026-12-30
 **Scope:** `hooks/opencode`, `src/agent_village`, `web/src`, docs
 **Related:** `spec.md` (what and why), `specs/agent-top-first/spec.md`, `docs/adr/0002-read-opencode-through-a-plugin-and-its-database.md`
@@ -74,7 +74,7 @@ Rejected:
 
 | File | What it pins |
 | --- | --- |
-| `web/test/opencode-plugin.test.ts` | The real plugin files on events recorded from opencode 2.7.0: fields, order, one file per event with several copies loaded, errors swallowed, the terminal file. |
+| `web/test/opencode-plugin.test.js` | The real plugin files on events recorded from opencode 2.7.0: fields, order, one file per event with several copies loaded, errors swallowed, the terminal file. |
 | `tests/fixtures/opencode/` | The recorded events and the spool lines the plugin makes of them. Both test suites use the same files, so the two sides cannot drift apart. |
 | `tests/test_opencode.py` | Those spool lines through adapter, reducer and daemon. Backfill, chat and usage from a database with opencode's real schema. Terminals: tabs, closing, restart. Stop and prompt safety. |
 | `tests/test_hookinstall.py`, `test_terminal.py`, `test_top.py` | Install and uninstall, `opencode --session`, the second row, resume, rename. |
@@ -124,6 +124,15 @@ All checked by running opencode 2.7.0 on 2026-12-30.
 ## Open questions
 
 None.
+
+## Deviations
+
+- The plugin's test is `.js`: the web project has no types for Node, and the plugin is plain JavaScript.
+- Stop interrupts subagents before their parent, and the parent also when it is idle. In the first end-to-end run the interrupted subagent woke its parent, which then ran another turn without a terminal.
+- `_sync_terminals` remembers which terminal a session was last in. The plugin removes its file shortly before the process exits, and a poll in between took closing for a tab switch.
+- A step that is cut short carries tokens in `session.step.failed`. The end-to-end totals were one step short without it.
+- Before typing, the daemon also asks the terminal file whether anything is open. After a restart it does not know how many questions there are.
+- The `SRC` column of `agent-top` went from 6 to 8, since "opencode" was cut off.
 
 ## Execution checklist
 

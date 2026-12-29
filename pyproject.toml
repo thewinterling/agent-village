@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-village"
 version = "0.1.0"
-description = "Sims-style live overview of every running Claude Code and Cursor agent"
+description = "Sims-style live overview of every running Claude Code, opencode and Cursor agent"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
