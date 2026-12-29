@@ -40,6 +40,7 @@ class ReducerConfig:
     cursor_silence_waiting_s: float = 45.0
     #: Move finished agents out of the cafe so it doesn't fill up with the morning's sessions.
     #: They go to bed rather than home: a day's work stays on the map, just out of the way.
+    #: Not for a Claude session that is still open: closing it is what sends it to bed.
     done_to_hotel_s: float = 3600.0
     #: Any subagent or Cursor agent silent this long is presumed dead even without a SessionEnd.
     #: Claude sessions have no such limit: they stay for as long as Claude Code keeps them.
@@ -421,6 +422,9 @@ def _tick_agent(agent: Agent, now: datetime, config: ReducerConfig) -> Agent:
             waiting_inferred=True,
             waiting_reason="cursor_silence",
         )
+
+    if agent.is_conversation and agent.pid:
+        return agent  # its terminal is still open, so it is idle however long ago it finished
 
     # The cafe is the only way into the hotel. Nothing checks in straight from the workshop or
     # the bench: turning in is something you do after you have finished, not instead of it.

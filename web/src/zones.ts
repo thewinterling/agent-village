@@ -90,7 +90,7 @@ export const ZONES: Record<ZoneId, Zone> = {
     half: { x: 11.4, z: 9 },
     colour: 0x8a7050,
     arrangement: "table",
-    info: "Finished its turn and idle. Sessions are retired from here after an hour of silence.",
+    info: "Finished its turn and idle. A Claude session stays here until you close it.",
   },
   infirmary: {
     id: "infirmary",
@@ -125,8 +125,7 @@ export const ZONES: Record<ZoneId, Zone> = {
     arrangement: "beds",
     backWall: 3.0,
     info:
-      "Turned in. Finished over an hour ago, so it is out of the cafe but still on the map - " +
-      "this is the day's work, in one place. Prompt it and it gets up; after a day it leaves.",
+      "Turned in. The session is closed and can be resumed. Only the newest that fit the beds are here.",
   },
   door: {
     id: "door",

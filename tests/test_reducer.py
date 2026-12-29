@@ -434,6 +434,13 @@ class TestClosing:
         agent = only(world)
         assert (agent.state, agent.closed, agent.unread, agent.pid) == (AgentState.SLEEPING, True, False, None)
 
+    def test_one_that_is_still_open_never_falls_asleep(self):
+        """Among the closed ones you would not find it back."""
+        world = play(claude_line("UserPromptSubmit", at(0), prompt="go"), claude_line("Stop", at(1)))
+        for hours in (2, 72):
+            world = tick(world, at(hours * 3600))
+            assert only(world).state is AgentState.DONE
+
     def test_resuming_it_wakes_it_up(self):
         world = play(
             claude_line("UserPromptSubmit", at(0), prompt="go"),

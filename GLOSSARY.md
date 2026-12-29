@@ -55,7 +55,7 @@ Agents that finished and whose result you have already read.
 _Avoid_: Done
 
 **Sleeping**:
-Agents that finished long ago or whose session you closed. They stay for as long as the session can be resumed.
+Agents whose session is closed. A subagent or Cursor agent, which you cannot close, counts once it finished long ago. They stay for as long as the session can be resumed.
 _Avoid_: Old, archived
 
 ### Views

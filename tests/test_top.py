@@ -63,6 +63,11 @@ class TestVisibleRows:
     def test_the_selected_agent_stays_on_screen_in_a_folded_group(self):
         assert self.shown(selected="old")[-1] == "old"
 
+    def test_the_newest_sleeping_agents_fill_the_room_that_is_left(self):
+        agents = [agent(f"s{i}", "sleeping", group="sleeping") for i in range(5)]
+        rows = visible_rows(agents, [group("sleeping", 5)], room=2)
+        assert [r["sessionId"] for r in rows[1:]] == ["s0", "s1"]
+
     def test_dismissed_sessions_are_left_out_at_once(self):
         """The daemon keeps them a little longer, so the village can show them walk out."""
         rows = visible_rows([agent("a", "gone", group="sleeping"), agent("b", "done")], [], sleeping_open=True)
@@ -926,7 +931,8 @@ class TestFolding:
     def test_alt_z_shows_every_sleeping_agent(self, app):
         app.daemon.agents = [agent(f"s{i:02}", "sleeping", group="sleeping", lastPrompt="x") for i in range(40)]
         app.poll(force=True)
-        assert app._ids() == [top.NEW]
+        app.draw()
+        assert "s39" not in app._ids()
         press(app, SLEEPING)
         assert "s39" in app._ids()
 
