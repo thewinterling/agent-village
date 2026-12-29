@@ -7,11 +7,14 @@ import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agent_village import daemon
+from agent_village.control import ControlConfig
 from agent_village.daemon import Village, VillageConfig
-from agent_village.models import AgentState, Source
+from agent_village.models import AgentState, EventKind, Source, VillageEvent
 from agent_village.reaper import ReaperConfig, dead_sessions
 from agent_village.reducer import ReducerConfig
 from agent_village.spool import SpoolReader
@@ -253,3 +256,27 @@ class TestConfigurability:
         village.poll_once(at(1))
         assert village.store is None
         assert "stats" not in village.snapshot()
+
+
+class TestRestart:
+    def test_a_session_still_running_gets_its_process_back(self, tmp_path, monkeypatch):
+        """Hooks report the pid, but only on the next event. Until then it could not be typed at."""
+        sessions, proc = tmp_path / "sessions", tmp_path / "proc"
+        sessions.mkdir()
+        for pid, comm, sid in ((71, "claude", "alive"), (72, "bash", "recycled")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "comm").write_text(comm + "\n")
+            (sessions / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid}))
+        (sessions / "73.json").write_text("half a fi")
+
+        transcript = [VillageEvent(Source.CLAUDE, sid, EventKind.PROMPT_SUBMIT, at(0)) for sid in ("alive", "recycled")]
+        monkeypatch.setattr(daemon, "recent_claude_transcripts", lambda within: [tmp_path / "t.jsonl"])
+        monkeypatch.setattr(daemon, "recent_cursor_transcripts", lambda within: [])
+        monkeypatch.setattr(daemon, "summarise_claude", lambda path: SimpleNamespace(session_id="alive"))
+        monkeypatch.setattr(daemon, "summary_to_events", lambda summary: transcript)
+        monkeypatch.setattr(daemon, "read_claude_enrichment", lambda path, offset: ([], 0))
+
+        control = ControlConfig(proc_root=proc, sessions_dir=sessions)
+        village = Village(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False, control=control))
+        village.backfill()
+        assert {sid: a.pid for sid, a in village.world.agents.items()} == {"alive": 71, "recycled": None}

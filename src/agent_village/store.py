@@ -122,6 +122,11 @@ class HistoryStore:
             )
         self._conn.commit()
 
+    def departed(self) -> set[str]:
+        """Sessions that were dismissed or ended, and have done nothing since."""
+        rows = self._conn.execute("SELECT session_id, to_state, MAX(id) FROM transitions GROUP BY session_id")
+        return {row["session_id"] for row in rows if row["to_state"] == AgentState.GONE}
+
     def recent_transitions(self, limit: int = 500) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:
             cur.execute("SELECT * FROM transitions ORDER BY id DESC LIMIT ?", (limit,))

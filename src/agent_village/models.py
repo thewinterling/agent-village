@@ -228,21 +228,21 @@ class Agent:
     def _lead(self) -> str | None:
         """The few words saying what this session is about.
 
-        The live title first, because it is the only one that keeps up with the work. Claude
-        Code's own title describes how the conversation opened, which is still better than a
-        plan inferred from how often a filename comes up.
+        Claude Code's own name first, so a session is called the same here as there. Without one,
+        a title written about the work beats a plan inferred from how often a filename comes up.
         """
-        return self.live_title or self.title or plan_topic(self.plan)
+        return self.title or self.live_title or plan_topic(self.plan)
 
     def display_name(self) -> str:
-        """What to call this agent everywhere in the UI: what it is doing, and where.
+        """What to call this agent everywhere in the UI.
 
-        The branch goes after the topic when it says something about the work. A default
+        Its given name as it is: the user's, or else Claude Code's. Without one, what it is doing
+        and where. The branch goes after the topic when it says something about the work. A default
         branch does not - most sessions sit on one - so it is left off rather than making
         every other name end in `- main`.
         """
-        if self.custom_title:
-            return self.custom_title
+        if given := self.custom_title or self.title:
+            return given
         lead = self._lead()
         branch = self.git_branch if self.git_branch not in DEFAULT_BRANCHES else None
         if lead:
@@ -261,8 +261,6 @@ class Agent:
         gist = prompt_gist(self.last_prompt)
         if gist and gist != lead:
             return gist
-        if self.title and self.title != lead:
-            return self.title
         return f"{self.agent_type} subagent" if self.agent_type else None
 
     def state_age_s(self, now: datetime) -> float:

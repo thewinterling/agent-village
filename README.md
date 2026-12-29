@@ -14,8 +14,13 @@ Each agent is an avatar in an isometric 3D village. Where it stands tells you wh
 | Hotel      | `sleeping`            | Finished over an hour ago. The day's work, parked.   |
 | Front door | `spawning`, `gone`    | Arriving or leaving.                                 |
 
-Hover an avatar for a summary card; click for the full drawer (prompt, recent tools, token
-spend, and a `claude --resume` command you can copy).
+Hover an avatar for a summary card; click for the full drawer (the agent's terminal, recent
+tools, token spend, and a `claude --resume` command you can copy).
+
+The terminal is exactly what Claude Code printed: for a Claude session running in tmux it is read
+straight off the pane (`tmux capture-pane`, last 3000 lines, colours kept). Everything else -
+Cursor agents, sessions outside tmux, finished ones - is rebuilt from the transcript in Claude
+Code's layout: `❯` prompts, `●` replies and tool calls, `⎿` results cut to three lines.
 
 ## Running it
 
@@ -34,16 +39,45 @@ village is populated before any hook has fired. `--backfill-hours 0` turns that 
 ### From the terminal
 
 `agent-top` is the same village as a btop-style list, for when a browser is one window too
-many. It talks to the running daemon, so it shows the same names and "what happened" summary
-and offers the same actions:
+many. It talks to the running daemon, so it shows the same names and terminal and offers the same
+actions:
 
 ```bash
 .venv/bin/agent-top           # --url if villaged is not on 127.0.0.1:8847
 ```
 
-`↑↓`/`jk` pick the agent whose chat the details pane shows. `enter` moves into the pane, where
-`↑↓` scroll and `PgUp`/`PgDn` page; `esc` or `←` goes back to the list. `p` sends a prompt,
-`r` renames, `s` stops, `d` dismisses, `q` quits.
+`alt` is the prefix for everything `agent-top` does itself, in the list and in a chat alike:
+
+| Key                | What                                                                            |
+| ------------------ | ------------------------------------------------------------------------------- |
+| `alt+↑↓`           | Pick the agent. In a chat, go straight to the next one's.                       |
+| `alt+→`, `alt+←`   | Open the chat, go back to the list.                                             |
+| `alt+n`            | New Claude session. Asks for a folder, `tab` completes it, and opens the chat.  |
+|                    | `alt+→` on the list's last row does the same.                                   |
+| `alt+r`            | Rename, in Claude Code too when it is idle.                                     |
+| `alt+s`, `alt+d`   | Stop, dismiss. Both ask first, and only `y` goes ahead.                         |
+| `alt+u`            | Show or hide the token usage chart, hidden by default.                          |
+| `alt+q`            | Quit.                                                                           |
+
+The chat of a Claude session in tmux is its own terminal, live: you type into Claude's own prompt,
+and every key without `alt` works as it does there, from `shift+tab` and `/` menus to permission
+dialogs and pastes. That includes `esc` and `ctrl-c`, which interrupt Claude. There are three
+exceptions: `←` at an empty prompt does nothing, where Claude would move the session to the
+background. `PgUp`/`PgDn` scroll, until you type something. `ctrl-z` is ignored, since it would
+leave a shell in front that runs whatever is typed next. Other `alt` keys go to Claude as well.
+
+A session that runs in the background (`claude --bg`, or `←` in Claude) works the same. It has no pane,
+so `agent-top` opens a hidden one with `claude attach` for as long as its chat is open. `alt+s` leaves
+it alone: its process is a service shared by all background sessions. `claude stop <id>` stops it.
+
+Other sessions are read only, with the reason in the title. `↑↓`, `PgUp`/`PgDn` and `Home`/`End`
+scroll them.
+
+A new session runs in a tmux window of its own, which closes when Claude exits. The last
+active session is on top. Agents in the middle of a turn count as active now and lead the list, and
+one that needs you lights up. Sessions that never
+got a prompt and have no process left are not listed. A narrow window drops the less important
+columns to keep the names readable.
 
 ### Keeping it up
 
@@ -96,9 +130,11 @@ Immediately before signalling, the daemon reads `/proc/<pid>/comm` and refuses u
 `claude`. Pids get recycled, and a stale one could be anything by then.
 
 **Dismiss** retires the avatar and touches nothing outside the village. It is the safe one, and
-the only action available on a Cursor agent. Note that it does not make an agent stop: a
-still-running agent reappears on its next hook event. Dismiss is for clearing out sessions that
-have already finished.
+the only action available on a Cursor agent. The row leaves `agent-top` at once and stays away, also
+when the daemon restarts. Note that it does not make an agent stop: one that is still working
+reappears on its next hook event, and a finished one when you prompt it again.
+
+A session you move to the background goes on under a new id. The old one then leaves by itself.
 
 Both need two clicks - the first arms the button, the second acts.
 
@@ -136,16 +172,21 @@ The daemon's core is a pure reducer, `(World, VillageEvent) -> World`, plus a `t
 for time-based transitions. Both are side-effect free, which is why the state machine can be
 tested without a running agent, a socket, or a clock.
 
-### Live titles
+### Names
 
-Claude Code titles a session once, from how it opened, so a long session's title goes stale
-within the hour, and a third of sessions never get one. While a session is active, the daemon
-asks Haiku for a 3-6 word title from its latest five prompts whenever a new one arrives, at most
-once every three minutes per session. The call goes through the `claude` CLI in print mode, with
-hooks, tools and settings files off and nothing saved, so it never shows up as an agent of its
-own. The name is that live title, then Claude Code's own title, then the plan being followed,
-with the branch after it unless it is `main` or another default branch. `villaged
---no-live-titles` turns it off; without the `claude` CLI on `PATH` it does nothing.
+A session goes by the name Claude Code gave it, exactly as it is there. A name you give it in the
+village comes before that, until you `/rename` it in Claude Code. `alt+r` in `agent-top` does both:
+it also types `/rename` into the session's terminal, but only while Claude is idle and its prompt is
+empty. Otherwise the name changes in the village alone, and a note says so. Renaming in the browser
+never reaches Claude Code.
+
+A third of sessions never get a name. While one of those is active, the daemon asks Haiku for a
+3-6 word title from its latest five prompts whenever a new one arrives, at most once every half
+hour per session. The call goes through the `claude` CLI in print mode, with hooks, tools and
+settings files off and nothing saved, so it never shows up as an agent of its own. The name is
+that live title, or else the plan being followed, with the branch after it unless it is `main`
+or another default branch. `villaged --no-live-titles` turns it off; without the `claude` CLI on
+`PATH` it does nothing.
 
 ### Known gap: Cursor cannot report "waiting"
 
@@ -161,19 +202,21 @@ inferred one gets `?`.
 | `hooks/village-emit.sh`         | The only code that runs inside an agent loop.              |
 | `src/agent_village/adapters.py` | Claude and Cursor hook payloads -> one normalised event.    |
 | `src/agent_village/reducer.py`  | The state machine. Pure.                                   |
-| `src/agent_village/transcript.py` | Backfill and enrichment (titles, token counts, MR links). |
+| `src/agent_village/transcript.py` | Backfill, enrichment (titles, token counts, MR links), and the chat rebuilt from a transcript. |
+| `src/agent_village/screen.py`   | Terminal output as styled spans, the shape both front ends draw. |
 | `src/agent_village/daemon.py`   | Spool tailer, reaper, snapshot.                            |
 | `src/agent_village/titling.py` | Live session titles from Haiku, off the poll loop.         |
-| `src/agent_village/control.py`  | Stop and dismiss, plus the request guard on the write endpoints. |
+| `src/agent_village/control.py`  | Stop, dismiss, prompt and pane capture, plus the request guard on the write endpoints. |
 | `src/agent_village/server.py`   | FastAPI, WebSocket fan-out, `/table` debug view.           |
 | `src/agent_village/top.py`      | `agent-top`, the terminal view. A client of the daemon's API. |
+| `src/agent_village/terminal.py` | An agent's own tmux pane: what it shows, and keys for it.  |
 | `web/src/zones.ts`              | Zone geometry and slot assignment. No three.js, so testable. |
 
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 258 tests
-cd web && npx vitest run  # 98 tests
+.venv/bin/pytest          # 438 tests
+cd web && npx vitest run  # 114 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs both suites plus the web build, the pre-commit hooks

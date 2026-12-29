@@ -80,6 +80,7 @@ class TestRememberingPrompts:
         )
         world = apply(world, event)
         assert world.agents["sess-1"].live_title == "CI setup"
+        assert world.agents["sess-1"].title is None, "it is not a name Claude Code gave it"
         assert world.agents["sess-1"].state is AgentState.THINKING, "a title must not move the avatar"
 
 
@@ -143,6 +144,7 @@ class TestWhenATitleIsAskedFor:
             agent(session_id="gone", state=AgentState.GONE),
             agent(session_id="sub", parent_session_id="sess-1"),
             agent(session_id="mute", recent_prompts=()),
+            agent(session_id="named", title="Claude Code already named it"),
         ]
         t.start_due(quiet, at(0))
         assert model.asked == []

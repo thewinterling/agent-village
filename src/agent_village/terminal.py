@@ -1,0 +1,162 @@
+"""An agent's own tmux pane, seen and typed into from `agent-top`.
+
+This talks to tmux directly rather than through the daemon: a key has to show up at once, and the
+pane is on this machine or there is nothing to type into. The pane is looked up from the agent's
+process here, never taken from the daemon, so a daemon on another host cannot point it anywhere.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from .control import CAPTURE_LINES, DEFAULT_CONTROL, ControlConfig, pane_for_pid, process_comm
+from .screen import Line, parse_ansi
+
+#: Bytes per `send-keys` call. tmux refuses messages over 16 KB, and each byte costs three there.
+_CHUNK = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    """The pane at one moment. The cursor counts from the first line of the visible screen."""
+
+    lines: list[Line]
+    cursor_y: int = 0
+    cursor_x: int = 0
+    #: Claude Code's full-screen mode, which has no scrollback and pages by itself.
+    alternate: bool = False
+    #: Somebody left the pane scrolled back in tmux, where it would swallow keys.
+    copy_mode: bool = False
+
+    def at_empty_prompt(self) -> bool:
+        """Whether the cursor is in Claude's input box and nothing is typed there.
+
+        The box is a line between two rules. A dialog has none, and a longer draft pushes them apart.
+        Grey text in it is only a suggestion.
+        """
+        y = self.cursor_y
+        if not 0 < y < len(self.lines) - 1:
+            return False
+        above, line, below = (self.lines[i] for i in (y - 1, y, y + 1))
+        if not all(rule and rule[0]["t"].startswith("───") for rule in (above, below)):
+            return False
+        return "".join(span["t"] for span in line if not span.get("d")).strip() == "❯"
+
+
+class Terminal:
+    def __init__(
+        self, pid: int, pane: str, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run
+    ) -> None:
+        self.pid, self.pane, self.config, self._run = pid, pane, config, run
+        self._copy_mode = False
+        #: Whether the pane was opened only to look through, as for a background session.
+        self._ours = False
+
+    @classmethod
+    def open(cls, pid: int, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run):
+        """The terminal of a running Claude process, or None when it is gone or not in tmux."""
+        if process_comm(pid, config) not in config.allowed_comms:
+            return None
+        pane = pane_for_pid(pid, config, run=run)
+        return cls(pid, pane, config, run=run) if pane else None
+
+    @classmethod
+    def start(
+        cls, folder: str, claude: str, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run
+    ):
+        """A new Claude session in a tmux window of its own, or None when tmux will not have it.
+
+        The window opens in the background and closes when Claude exits. `claude` is started without
+        a shell in between, so the pane's process is the session's own.
+        """
+        where = ("-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", folder, claude)
+        # A window needs a running tmux to go into. Without one, the session brings its own.
+        for command in ("new-window", "new-session"):
+            if out := _tmux(run, config, command, *where):
+                pane, pid = out.split()
+                return cls(int(pid), pane, config, run=run)
+        return None
+
+    @classmethod
+    def attach(
+        cls,
+        job: str,
+        claude: str,
+        size: tuple[int, int],
+        config: ControlConfig = DEFAULT_CONTROL,
+        *,
+        run: Callable = subprocess.run,
+    ):
+        """A terminal on a background session, or None when tmux will not have it. `close` it after use.
+
+        Such a session has no pane, but `claude attach` shows it in any number of them, each at its own
+        size. This one lives in a tmux session of its own, so it does not turn up among your windows.
+        """
+        where = ("-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-x", str(size[0]), "-y", str(size[1]))
+        out = _tmux(run, config, "new-session", *where, claude, "attach", job)
+        if not out:
+            return None
+        pane, pid = out.split()
+        attached = cls(int(pid), pane, config, run=run)
+        attached._ours = True
+        return attached
+
+    def close(self) -> None:
+        """Let go of the terminal. Only what `attach` opened is closed, and the session behind it runs on."""
+        if self._ours:
+            self._tmux("kill-pane", "-t", self.pane)
+
+    def view(self, history: bool = False) -> Frame | None:
+        """What the pane shows now, with its scrollback if asked. None once it has closed."""
+        status = "#{cursor_x} #{cursor_y} #{alternate_on} #{pane_in_mode}"
+        out = self._tmux(
+            *("display-message", "-p", "-t", self.pane, status, ";"),
+            *("capture-pane", "-p", "-e", "-t", self.pane),
+            *(("-S", f"-{CAPTURE_LINES}") if history else ()),
+        )
+        if out is None:
+            return None
+        first, _, text = out.partition("\n")
+        x, y, alternate, mode = (int(field or 0) for field in first.split(" "))
+        self._copy_mode = bool(mode)
+        return Frame(parse_ansi(text), y, x, bool(alternate), self._copy_mode)
+
+    def send(self, data: bytes) -> bool:
+        """Type raw bytes into the pane. False when Claude is no longer the one reading them.
+
+        Checked every time: once Claude exits the pane is a shell, and a prompt typed there is a
+        command. Ctrl-Z never goes through, because suspending Claude leaves the same shell.
+        """
+        if process_comm(self.pid, self.config) not in self.config.allowed_comms:
+            return False
+        data = data.replace(b"\x1a", b"")
+        if data and self._copy_mode:
+            self._tmux("send-keys", "-t", self.pane, "-X", "cancel")
+            self._copy_mode = False
+        for i in range(0, len(data), _CHUNK):
+            keys = [f"{byte:02x}" for byte in data[i : i + _CHUNK]]
+            if self._tmux("send-keys", "-t", self.pane, "-H", *keys) is None:
+                return False
+        return True
+
+    def command(self, text: str) -> bool:
+        """Run a slash command, if Claude is at an empty prompt. False when it was not, and nothing was typed."""
+        frame = self.view()
+        if not frame or not frame.at_empty_prompt():
+            return False
+        # Enter by itself: in one go with the text it would be read as part of a paste.
+        return self.send(text.encode()) and self.send(b"\r")
+
+    def _tmux(self, *args: str) -> str | None:
+        return _tmux(self._run, self.config, *args)
+
+
+def _tmux(run: Callable, config: ControlConfig, *args: str) -> str | None:
+    """What a tmux command printed, or None when it failed."""
+    try:
+        done = run([config.tmux, *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None

@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { ago, barHeights, hoverPosition, visibleBuckets } from "../src/hud";
+import { ago, barHeights, hoverPosition, screenHtml, visibleBuckets, xtermColour } from "../src/hud";
 import type { UsageBucket } from "../src/types";
 
 /** As `/api/usage` returns them: oldest first, one per minute, quiet ones included. */
@@ -129,5 +129,40 @@ describe("ago", () => {
 
   it("does not say '0s ago' for something happening right now", () => {
     expect(ago(new Date(now).toISOString(), now)).toBe("just now");
+  });
+});
+
+/**
+ * The drawer's terminal. The daemon hands over the agent's tmux pane (or a transcript drawn
+ * the same way) as styled spans; the page must draw them with the terminal's own colours.
+ */
+describe("screenHtml", () => {
+  it("draws a Claude Code tool line in its colours", () => {
+    const html = screenHtml([[{ t: "●", fg: 114 }, { t: " " }, { t: "Bash", b: 1 }, { t: "(ls)" }]]);
+    expect(html).toBe(
+      '<span style="color:#87d787">●</span> <span style="font-weight:700">Bash</span>(ls)',
+    );
+  });
+
+  it("puts one line of output per terminal line", () => {
+    expect(screenHtml([[{ t: "a" }], [], [{ t: "b" }]])).toBe("a\n\nb");
+  });
+
+  it("escapes what the agent printed rather than running it as markup", () => {
+    expect(screenHtml([[{ t: "<img src=x onerror=alert(1)>" }]])).toBe("&lt;img src=x onerror=alert(1)&gt;");
+  });
+
+  it("swaps colours for reverse video, falling back to the terminal's own", () => {
+    expect(screenHtml([[{ t: "x", fg: 1, r: 1 }]])).toBe(
+      '<span style="color:var(--term-bg);background:#cd0000">x</span>',
+    );
+  });
+});
+
+describe("xtermColour", () => {
+  it("matches the xterm palette across its three ranges", () => {
+    expect(xtermColour(9)).toBe("#ff0000");
+    expect(xtermColour(231)).toBe("#ffffff");
+    expect(xtermColour(237)).toBe("#3a3a3a");
   });
 });
