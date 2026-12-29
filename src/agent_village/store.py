@@ -248,7 +248,11 @@ class HistoryStore:
                 (start.isoformat(),),
             )
             counts = {row["kind"]: row["n"] for row in cur.fetchall()}
-            cur.execute("SELECT COUNT(DISTINCT session_id) AS n FROM events WHERE ts >= ?", (start.isoformat(),))
+            # Left to itself SQLite reads the whole log through the session index, on every frame.
+            cur.execute(
+                "SELECT COUNT(DISTINCT session_id) AS n FROM events INDEXED BY events_ts WHERE ts >= ?",
+                (start.isoformat(),),
+            )
             sessions = cur.fetchone()["n"]
         return {
             "sessions": sessions,
