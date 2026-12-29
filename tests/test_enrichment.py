@@ -13,8 +13,9 @@ from datetime import timedelta
 
 import pytest
 
+from agent_village.control import ControlConfig
 from agent_village.daemon import Village, VillageConfig
-from agent_village.models import EventKind
+from agent_village.models import AgentState, EventKind, utcnow
 from agent_village.transcript import claude_enrichment, read_claude_enrichment
 from conftest import at
 
@@ -108,6 +109,43 @@ class TestIncrementalRead:
         path.write_text(title("t") + mr(1) + usage(5, 5))
         kinds = [e.kind for e in claude_enrichment(path)]
         assert kinds == [EventKind.TITLE, EventKind.PR_LINK, EventKind.USAGE]
+
+
+class TestASessionThatContinuesUnderAnotherId:
+    """Moving a session to the background gives it a new id. Showing the old one too lists it twice."""
+
+    MOVED = record(type="continued-in", continuedInSessionId="sess-background")
+
+    @pytest.fixture
+    def path(self, tmp_path, monkeypatch):
+        path = tmp_path / "sess-claude.jsonl"
+        monkeypatch.setattr("agent_village.daemon.recent_claude_transcripts", lambda within: [path])
+        monkeypatch.setattr("agent_village.daemon.recent_cursor_transcripts", lambda within: [])
+        return path
+
+    @pytest.fixture
+    def village(self, tmp_path):
+        control = ControlConfig(sessions_dir=tmp_path / "none")
+        return Village(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False, control=control))
+
+    def test_the_old_one_leaves(self, village, path):
+        path.write_text(usage(5, 5))
+        village.backfill()
+        assert village.world.agents["sess-claude"].state is AgentState.DONE
+
+        path.write_text(usage(5, 5) + self.MOVED)
+        village.poll_once(utcnow())
+        assert "sess-claude" not in village.world.agents
+
+    def test_it_stays_away_when_the_daemon_restarts(self, village, path):
+        path.write_text(usage(5, 5) + self.MOVED + title("written later"))
+        village.backfill()
+        assert village.world.agents["sess-claude"].state is AgentState.GONE
+
+    def test_it_is_kept_when_it_was_resumed_since(self, village, path):
+        path.write_text(usage(5, 5) + self.MOVED + usage(5, 5))
+        village.backfill()
+        assert village.world.agents["sess-claude"].state is AgentState.DONE
 
 
 class TestLiveMergeRequests:

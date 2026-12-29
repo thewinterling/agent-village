@@ -82,11 +82,10 @@
       /* Branch names get long. Let them wrap rather than widen the card or spill out of it. */
       .hv-name { font-weight: 650; margin-bottom: 1px; overflow-wrap: anywhere; }
       .hv-sub { font-size: 12px; color: #aeb6c6; margin-bottom: 3px; }
-      .story { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
-    .story li { border-left: 2px solid #3f6ea8; padding-left: 9px; }
-    .st-ask { font-weight: 600; overflow-wrap: anywhere; }
-    .st-out { color: #c6cdda; margin-top: 2px; overflow-wrap: anywhere; }
-    .st-meta { font-size: 11px; color: var(--dim); margin-top: 3px; }
+    /* An agent's terminal, unwrapped like the real one: tables and boxes stay intact. */
+    #drawer-body pre.term { --term-fg: #e5e5e5; --term-bg: #0d1117; margin: 0; padding: 8px 10px; max-height: 60vh;
+      overflow: auto; white-space: pre; color: var(--term-fg); background: var(--term-bg);
+      border-radius: 6px; font: 12px/1.35 ui-monospace, "JetBrains Mono", Menlo, monospace; }
     .prompt-box { display: flex; gap: 8px; align-items: stretch; }
     .prompt-box textarea {
       flex: 1; resize: vertical; font: inherit; font-size: 13px; padding: 6px 8px;

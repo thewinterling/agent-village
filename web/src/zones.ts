@@ -383,6 +383,15 @@ export function toScreen(p: Vec2): Vec2 {
   return { x: (p.x - p.z) * Math.SQRT1_2, z: (p.x + p.z) / Math.sqrt(6) };
 }
 
+/**
+ * The agents the village has room for. Closed sessions stay for weeks, so the hotel only takes the
+ * newest ones that fit its beds. The daemon sends those first.
+ */
+export function housed(agents: Agent[]): Agent[] {
+  let beds = HOTEL_BEDS;
+  return agents.filter((a) => a.state !== "sleeping" || beds-- > 0);
+}
+
 /** Which seat an agent has taken, remembered between snapshots by the caller. */
 export interface Seat {
   zone: ZoneId;

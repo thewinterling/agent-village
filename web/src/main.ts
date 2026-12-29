@@ -12,7 +12,7 @@ import type { Agent, GroupId, WorldSnapshot } from "./types";
 import { createStage } from "./world";
 import { ZoneInfo } from "./zoneinfo";
 import { routeTo } from "./paths";
-import { layout, zoneFor, type Seat } from "./zones";
+import { housed, layout, zoneFor, type Seat } from "./zones";
 
 const canvas = document.getElementById("stage") as HTMLCanvasElement;
 const stage = createStage(canvas);
@@ -144,15 +144,16 @@ function pickAgent(): string | null {
 
 function onWorld(world: WorldSnapshot): void {
   latest = world;
+  const agents = housed(world.agents);
   // Each arrival takes the free seat nearest the door its route comes in by.
-  const positions = layout(world.agents, seats, (agent) => {
+  const positions = layout(agents, seats, (agent) => {
     const p = avatars.get(agent.sessionId)?.group.position ?? SPAWN;
     const from = { x: p.x, z: p.z };
     return routeTo(from, zoneFor(agent)).at(-1) ?? from;
   });
   const seen = new Set<string>();
 
-  for (const agent of world.agents) {
+  for (const agent of agents) {
     seen.add(agent.sessionId);
     const target = positions.get(agent.sessionId) ?? { x: 0, z: 0 };
     let avatar = avatars.get(agent.sessionId);

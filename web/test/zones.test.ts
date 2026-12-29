@@ -18,6 +18,7 @@ import {
   type ZoneId,
   bedPosition,
   deskPosition,
+  housed,
   layout,
   signAnchor,
   slotPosition,
@@ -512,5 +513,15 @@ describe("state colours", () => {
   it("makes waiting and failed visually distinct from everything calm", () => {
     expect(STATE_COLOUR.waiting).not.toBe(STATE_COLOUR.done);
     expect(STATE_COLOUR.failed).not.toBe(STATE_COLOUR.working);
+  });
+});
+
+describe("housed", () => {
+  it("gives the beds to the newest sleepers and always has room for everyone awake", () => {
+    const sleepers = Array.from({ length: HOTEL_BEDS + 5 }, (_, i) => agent({ sessionId: `s${i}`, state: "sleeping" }));
+    const ids = housed([...sleepers, agent({ sessionId: "busy" })]).map((a) => a.sessionId);
+    expect(ids).toHaveLength(HOTEL_BEDS + 1);
+    expect(ids).toContain("s0");
+    expect(ids).toContain("busy");
   });
 });

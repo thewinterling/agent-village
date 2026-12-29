@@ -1,6 +1,6 @@
 /** Hover card, detail drawer, counters and the history scrubber. Plain DOM over the canvas. */
 
-import type { Agent, AgentDetail, UsageBucket, UsageSeries, WorldSnapshot } from "./types";
+import type { Agent, AgentDetail, ScreenLine, UsageBucket, UsageSeries, WorldSnapshot } from "./types";
 import { stateColourCss } from "./avatars";
 import { dismissAgent, markRead, promptAgent, renameAgent, stopAgent } from "./control";
 
@@ -70,12 +70,13 @@ export const esc = (v: unknown): string =>
   String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
 export const dur = (s: number): string =>
-  s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s` : `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  s < 60 ? `${Math.round(s)}s`
+  : s < 3600 ? `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`
+  : s < 86400 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
+  : `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
 
 const num = (n: number): string =>
   n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-
-const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? "" : "s"}`;
 
 /** A slice of the usage strip is a whole minute wide, so seconds would be noise. */
 const clockMinute = (iso: string): string =>
@@ -85,6 +86,44 @@ export const ago = (iso: string, now: number = Date.now()): string => {
   const seconds = (now - new Date(iso).getTime()) / 1000;
   return seconds < 1 ? "just now" : `${dur(seconds)} ago`;
 };
+
+/** The xterm 256-colour palette entry `n` as CSS, the way the terminal itself draws it. */
+export function xtermColour(n: number): string {
+  const basic = [
+    "#000000", "#cd0000", "#00cd00", "#cdcd00", "#0000ee", "#cd00cd", "#00cdcd", "#e5e5e5",
+    "#7f7f7f", "#ff0000", "#00ff00", "#ffff00", "#5c5cff", "#ff00ff", "#00ffff", "#ffffff",
+  ];
+  if (n < 16) return basic[n]!;
+  const hex = (v: number): string => v.toString(16).padStart(2, "0");
+  if (n >= 232) return `#${hex(8 + 10 * (n - 232)).repeat(3)}`;
+  const level = (i: number): number => (i ? 55 + 40 * i : 0);
+  const c = n - 16;
+  return `#${hex(level(Math.floor(c / 36)))}${hex(level(Math.floor(c / 6) % 6))}${hex(level(c % 6))}`;
+}
+
+/** Terminal lines from `/api/agents/<id>` as HTML for a `<pre>`, colours and all. */
+export function screenHtml(lines: ScreenLine[]): string {
+  return lines
+    .map((line) =>
+      line
+        .map((s) => {
+          let fg = s.fg === undefined ? null : xtermColour(s.fg);
+          let bg = s.bg === undefined ? null : xtermColour(s.bg);
+          if (s.r) [fg, bg] = [bg ?? "var(--term-bg)", fg ?? "var(--term-fg)"];
+          const css = [
+            fg && `color:${fg}`,
+            bg && `background:${bg}`,
+            s.b && "font-weight:700",
+            s.d && "opacity:.6",
+            s.i && "font-style:italic",
+            s.u && "text-decoration:underline",
+          ].filter(Boolean);
+          return css.length ? `<span style="${css.join(";")}">${esc(s.t)}</span>` : esc(s.t);
+        })
+        .join(""),
+    )
+    .join("\n");
+}
 
 export class Hud {
   private readonly hover = document.getElementById("hover")!;
@@ -225,13 +264,9 @@ export class Hud {
           </li>`)
         .join("")}</ul>`) : ""}
 
-      ${a.narrative.length ? section(`what happened (${plural(a.narrative.length, "turn")})`,
-        `<ol class="story">${a.narrative.map((t) => `
-          <li>
-            <div class="st-ask">${esc(t.ask)}</div>
-            <div class="st-out">${t.outcome ? esc(t.outcome) : '<i class="dim">still working on it&hellip;</i>'}</div>
-            <div class="st-meta">${t.at ? clockMinute(t.at) : ""}${t.toolCalls ? ` &middot; ${plural(t.toolCalls, "tool call")}` : ""}</div>
-          </li>`).join("")}</ol>`) : ""}
+      ${a.screen.lines.length ? section(
+        a.screen.source === "tmux" ? "terminal" : "terminal <span class=\"dim\">(rebuilt from the transcript)</span>",
+        `<pre class="term" id="term">${screenHtml(a.screen.lines)}</pre>`) : ""}
 
       ${section("say something", a.canPrompt
         ? `<div class="prompt-box">
@@ -255,8 +290,8 @@ export class Hud {
         ${row("alive for", dur((Date.now() - Date.parse(a.spawnedAt)) / 1000))}
       `)}
 
-      ${/* The last turn of the story says this already, so only fall back to it. */ ""}
-      ${a.narrative.length ? "" : `
+      ${/* The terminal shows this already, so only fall back to it. */ ""}
+      ${a.screen.lines.length ? "" : `
         ${a.lastPrompt ? section("last prompt", `<pre>${esc(a.lastPrompt)}</pre>`) : ""}
         ${a.lastAssistant ? section("last response", `<pre>${esc(a.lastAssistant)}</pre>`) : ""}`}
 
@@ -290,6 +325,9 @@ export class Hud {
         }</div>`)}
 
       <div class="dim session-id">${esc(a.sessionId)}</div>`;
+    // Open on the newest output, the way the terminal itself would show it.
+    const term = document.getElementById("term");
+    if (term) term.scrollTop = term.scrollHeight;
 
     document.getElementById("copy-resume")?.addEventListener("click", (e) => {
       navigator.clipboard.writeText(a.resumeCommand ?? "");

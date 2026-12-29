@@ -136,14 +136,22 @@ export interface WorldSnapshot {
   };
 }
 
-/** One round trip in a session: what was asked, and how the agent said it went. */
-export interface Turn {
-  at: string | null;
-  ask: string;
-  /** The agent's closing line for that turn. Null while the turn is still running. */
-  outcome: string | null;
-  toolCalls: number;
+/**
+ * One run of text in an agent's terminal and how it is styled. Colours are xterm-256 palette
+ * indexes; `b`, `d`, `i`, `u`, `r` are bold, dim, italic, underline and reverse. Absent means off.
+ */
+export interface Span {
+  t: string;
+  fg?: number;
+  bg?: number;
+  b?: 1;
+  d?: 1;
+  i?: 1;
+  u?: 1;
+  r?: 1;
 }
+
+export type ScreenLine = Span[];
 
 export interface AgentDetail extends Agent {
   resumeCommand: string | null;
@@ -153,6 +161,7 @@ export interface AgentDetail extends Agent {
   /** False for anything without a terminal to type into: Cursor agents, subagents, dead pids. */
   canPrompt: boolean;
   promptBlockedReason: string | null;
-  narrative: Turn[];
+  /** The agent's terminal: its tmux pane when it has one, otherwise rebuilt from the transcript. */
+  screen: { source: "tmux" | "transcript"; lines: ScreenLine[] };
   timeline: { ts: string; kind: string; tool_name: string | null; detail: string | null }[];
 }

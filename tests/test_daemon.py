@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agent_village.control import Refused
+from agent_village import daemon
+from agent_village.control import ControlConfig, Refused
 from agent_village.daemon import Village, VillageConfig
-from agent_village.models import AgentState, Source
+from agent_village.models import AgentState, EventKind, Source, VillageEvent
 from agent_village.reaper import ReaperConfig, dead_sessions
 from agent_village.reducer import ReducerConfig
 from agent_village.spool import SpoolReader
@@ -125,14 +128,15 @@ class TestPollLoop:
 
 
 class TestReaper:
-    def test_a_claude_agent_whose_process_vanished_is_retired(self, village, tmp_path):
+    def test_a_claude_agent_whose_process_vanished_goes_to_sleep(self, village, tmp_path):
         empty = tmp_path / "empty-proc"
         empty.mkdir()
         # VillageConfig is frozen, so swap in a /proc with nothing in it.
         village.config = replace(village.config, reaper=ReaperConfig(proc_root=empty))
         drop(village.config.spool_dir, claude_line("UserPromptSubmit", at(0), pid=999999, prompt="go"))
         village.poll_once(at(1))
-        assert village.world.agents["sess-claude"].state is AgentState.GONE
+        agent = village.world.agents["sess-claude"]
+        assert (agent.state, agent.closed) == (AgentState.SLEEPING, True)
 
     def test_a_live_process_is_left_alone(self, village):
         # The village fixture's fake /proc contains 4242, the pid claude_line reports.
@@ -272,6 +276,129 @@ class TestUnread:
         assert self.restarted(village).world.agents["sess-claude"].unread is False
 
 
+def conversation(folder: Path, sid: str, **first) -> Path:
+    """A saved transcript, where Claude Code would keep it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{sid}.jsonl"
+    record = {"type": "user", "sessionId": sid, "timestamp": at(0).isoformat(), "message": {"content": f"do {sid}"}}
+    path.write_text(json.dumps({**record, "cwd": "/work/shop", "entrypoint": "cli", **first}) + "\n")
+    return path
+
+
+class TestKeptSessions:
+    """A Claude session is there for as long as Claude Code keeps its transcript."""
+
+    @pytest.fixture
+    def projects(self, tmp_path, monkeypatch) -> Path:
+        monkeypatch.setattr("agent_village.transcript.CLAUDE_PROJECTS", tmp_path / "projects")
+        return tmp_path / "projects" / "-work-shop"
+
+    @pytest.fixture
+    def config(self, tmp_path, fake_proc) -> VillageConfig:
+        return VillageConfig(
+            spool_dir=tmp_path / "spool",
+            db_path=tmp_path / "history.sqlite3",
+            reaper=ReaperConfig(proc_root=fake_proc),
+            control=ControlConfig(sessions_dir=tmp_path / "sessions"),
+        )
+
+    def started(self, config: VillageConfig) -> Village:
+        village = Village(config)
+        village.backfill()
+        return village
+
+    def test_old_ones_are_asleep_and_automated_runs_are_not_there(self, projects, config):
+        os.utime(conversation(projects, "ancient"), (0, 0))
+        conversation(projects, "script", entrypoint="sdk-cli")
+        village = self.started(config)
+        assert {sid: a.state for sid, a in village.world.agents.items()} == {"ancient": AgentState.SLEEPING}
+
+    def test_it_was_last_active_when_somebody_last_said_something(self, projects, config):
+        conversation(projects, "s1")  # written just now, about something said long ago
+        assert self.started(config).world.agents["s1"].last_event_at == at(0)
+
+    def test_it_is_resumed_where_it_was_started_not_where_it_went(self, projects, config):
+        path = conversation(projects, "s1")
+        with path.open("a") as handle:
+            handle.write(json.dumps({"type": "user", "cwd": "/work/shop/api", "message": {"content": "more"}}) + "\n")
+        detail = self.started(config).detail("s1")
+        assert (detail["closed"], detail["cwd"], detail["resumeFolder"]) == (True, "/work/shop/api", "/work/shop")
+
+    def test_one_that_claude_code_cleaned_up_is_gone(self, projects, config):
+        path = conversation(projects, "s1")
+        village = self.started(config)
+        path.unlink()
+        village.poll_once(at(10))
+        assert village.sessions() == []
+
+    def test_an_automated_run_does_not_go_to_sleep_when_it_ends(self, projects, config):
+        village = self.started(config)
+        conversation(projects, "script", entrypoint="sdk-cli")
+        drop(config.spool_dir, claude_line("UserPromptSubmit", at(0), session_id="script", prompt="go"))
+        drop(config.spool_dir, claude_line("SessionEnd", at(1), session_id="script", reason="other"))
+        village.poll_once(at(2))
+        assert "script" not in village.world.agents
+
+    def test_a_dismissed_one_is_still_found_after_a_restart_and_comes_back_whole(self, projects, config):
+        conversation(projects, "s1")
+        village = self.started(config)
+        village.dismiss_agent("s1", now=at(0))
+        village.poll_once(at(60))
+
+        village = self.started(config)
+        assert village.snapshot()["agents"] == []
+        assert [(s["sessionId"], s["state"]) for s in village.sessions()] == [("s1", "dismissed")]
+        assert village.detail("s1")["closed"] is True
+
+        drop(config.spool_dir, claude_line("SessionStart", at(70), session_id="s1", source="resume"))
+        village.poll_once(at(71))
+        assert village.world.agents["s1"].last_prompt == "do s1"
+
+    def test_one_closed_before_closed_sessions_were_kept_comes_back(self, projects, config):
+        conversation(projects, "s1")
+        village = self.started(config)
+        village.store._conn.execute("INSERT INTO transitions (ts, session_id, to_state) VALUES ('t', 's1', 'gone')")
+        assert "s1" in self.started(config).world.agents
+
+
+class TestReportedStatus:
+    """What Claude Code writes about itself covers what its hooks leave out."""
+
+    @pytest.fixture
+    def report(self, village, tmp_path, fake_proc):
+        sessions = tmp_path / "sessions"
+        sessions.mkdir()
+        village.config = replace(village.config, control=ControlConfig(sessions_dir=sessions))
+
+        def write(status: str, seconds: float) -> None:
+            record = {"pid": 4242, "sessionId": "sess-claude", "status": status}
+            record["statusUpdatedAt"] = int(at(seconds).timestamp() * 1000)
+            (sessions / "4242.json").write_text(json.dumps(record))
+
+        return write
+
+    def state(self, village, line: str, seconds: float) -> AgentState:
+        drop(village.config.spool_dir, line)
+        village.poll_once(at(seconds))
+        return village.world.agents["sess-claude"].state
+
+    def test_an_approved_command_no_longer_waits_while_it_runs(self, village, report):
+        ask = claude_line("PermissionRequest", at(10), tool_name="Bash")
+        report("busy", 5)
+        assert self.state(village, ask, 13) is AgentState.WAITING, "that was before it asked"
+        report("busy", 20)
+        village.poll_once(at(23))
+        assert village.world.agents["sess-claude"].state is AgentState.WORKING
+
+    def test_an_interrupted_turn_is_over_and_nothing_new_to_read(self, village, report):
+        report("idle", 20)
+        go = claude_line("UserPromptSubmit", at(10), prompt="go")
+        assert self.state(village, go, 21) is AgentState.THINKING, "its own hook may still be on its way"
+        village.poll_once(at(23))
+        agent = village.world.agents["sess-claude"]
+        assert (agent.state, agent.unread) == (AgentState.DONE, False)
+
+
 class TestAccounts:
     """Which Claude login a session runs under, by the name you gave that login."""
 
@@ -355,3 +482,27 @@ class TestConfigurability:
         village.poll_once(at(1))
         assert village.store is None
         assert "stats" not in village.snapshot()
+
+
+class TestRestart:
+    def test_a_session_still_running_gets_its_process_back(self, tmp_path, monkeypatch):
+        """Hooks report the pid, but only on the next event. Until then it could not be typed at."""
+        sessions, proc = tmp_path / "sessions", tmp_path / "proc"
+        sessions.mkdir()
+        for pid, comm, sid in ((71, "claude", "alive"), (72, "bash", "recycled")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "comm").write_text(comm + "\n")
+            (sessions / f"{pid}.json").write_text(json.dumps({"pid": pid, "sessionId": sid}))
+        (sessions / "73.json").write_text("half a fi")
+
+        transcript = [VillageEvent(Source.CLAUDE, sid, EventKind.PROMPT_SUBMIT, at(0)) for sid in ("alive", "recycled")]
+        monkeypatch.setattr(daemon, "recent_claude_transcripts", lambda within: [tmp_path / "t.jsonl"])
+        monkeypatch.setattr(daemon, "recent_cursor_transcripts", lambda within: [])
+        monkeypatch.setattr(daemon, "summarise_claude", lambda path: SimpleNamespace(session_id="alive"))
+        monkeypatch.setattr(daemon, "summary_to_events", lambda summary: transcript)
+        monkeypatch.setattr(daemon, "read_claude_enrichment", lambda path, offset: ([], 0))
+
+        control = ControlConfig(proc_root=proc, sessions_dir=sessions)
+        village = Village(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False, control=control))
+        village.backfill()
+        assert {sid: a.pid for sid, a in village.world.agents.items()} == {"alive": 71, "recycled": None}

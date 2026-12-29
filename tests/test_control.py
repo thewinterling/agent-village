@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from agent_village.control import (
     ControlConfig,
     Refused,
+    background_job,
     check_request,
     host_is_loopback,
     origin_is_loopback,
@@ -83,6 +84,31 @@ class TestWhatMayBeStopped:
         config = fake_proc(tmp_path, 4242, "postgres")
         reason = why_not_stoppable(an_agent(), config)
         assert reason and "postgres" in reason
+
+    def test_the_service_behind_background_sessions_is_never_signalled(self, tmp_path):
+        """Hooks of a background session report the service as its process. It runs all of them."""
+        config = fake_proc(tmp_path, 4242, "claude")
+        (config.proc_root / "4242" / "cmdline").write_bytes(b"/bin/claude\0daemon\0run\0--origin\0transient\0")
+        reason = why_not_stoppable(an_agent(session_id="ad61f0fd-dd58"), config)
+        assert reason and "claude stop ad61f0fd" in reason
+
+
+class TestFindingABackgroundSession:
+    def sessions(self, tmp_path, **record) -> ControlConfig:
+        folder, proc = tmp_path / "sessions", tmp_path / "proc"
+        folder.mkdir()
+        (proc / "7").mkdir(parents=True)
+        (folder / "7.json").write_text(json.dumps({"pid": 7, "sessionId": "s", "kind": "bg", "jobId": "j", **record}))
+        return ControlConfig(proc_root=proc, sessions_dir=folder)
+
+    def test_a_running_one_is_found_by_its_session(self, tmp_path):
+        config = self.sessions(tmp_path)
+        assert background_job("s", config) == "j"
+        assert background_job("other", config) is None
+
+    @pytest.mark.parametrize("record", [{"kind": "interactive"}, {"pid": 8}], ids=["in a terminal", "has ended"])
+    def test_others_are_not(self, tmp_path, record):
+        assert background_job("s", self.sessions(tmp_path, **record)) is None
 
 
 class TestStop:
@@ -166,6 +192,47 @@ class TestDismiss:
 
         village.dismiss_agent("conv-cursor", at(2))
         assert village.world.agents["conv-cursor"].state is AgentState.GONE
+
+    @pytest.mark.parametrize(
+        ("event", "payload"),
+        [
+            ("Notification", {"notification_type": "idle_prompt"}),
+            ("PreCompact", {"trigger": "auto"}),
+            ("SessionStart", {"source": "compact"}),
+            ("PostCompact", {"trigger": "auto"}),
+        ],
+    )
+    def test_what_claude_does_by_itself_does_not_bring_it_back(self, tmp_path, event, payload):
+        """An idle session reminds you of a finished turn, and compacts. A new prompt does bring it back."""
+        village = village_with_one(tmp_path)
+        village.dismiss_agent("sess-claude", at(2))
+        village.poll_once(at(30))
+
+        spool = tmp_path / "spool"
+        (spool / "0002.json").write_text(claude_line(event, at(60), pid=None, **payload))
+        village.poll_once(at(61))
+        assert "sess-claude" not in village.world.agents
+
+        (spool / "0003.json").write_text(claude_line("UserPromptSubmit", at(70), pid=None, prompt="go on"))
+        village.poll_once(at(71))
+        assert "sess-claude" in village.world.agents
+
+    def test_it_stays_away_when_the_daemon_restarts(self, tmp_path, monkeypatch):
+        """Its transcript is still there, and backfill makes an agent of every one it finds."""
+        path = tmp_path / "sess-claude.jsonl"
+        path.write_text(json.dumps({"type": "last-prompt", "lastPrompt": "hi", "sessionId": "sess-claude"}) + "\n")
+        monkeypatch.setattr("agent_village.daemon.recent_claude_transcripts", lambda within: [path])
+        monkeypatch.setattr("agent_village.daemon.recent_cursor_transcripts", lambda within: [])
+        village = village_with_one(tmp_path, history=True)
+
+        def restarted() -> Village:
+            again = Village(village.config)
+            again.backfill()
+            return again
+
+        assert "sess-claude" in restarted().world.agents
+        village.dismiss_agent("sess-claude", at(2))
+        assert "sess-claude" not in restarted().world.agents
 
     def test_dismissing_an_unknown_agent_is_refused(self, tmp_path):
         village = Village(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False))

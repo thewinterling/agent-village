@@ -72,6 +72,9 @@ _STATE_GROUP = {
     AgentState.GONE: Group.SLEEPING,
 }
 
+#: States an agent is in while its turn is running.
+MID_TURN = frozenset({AgentState.WAITING, AgentState.THINKING, AgentState.WORKING, AgentState.COMPACTING})
+
 #: States an avatar can never leave. Used by the store to retire agents.
 TERMINAL_STATES = frozenset({AgentState.GONE})
 
@@ -246,6 +249,16 @@ class Agent:
         return self.parent_session_id is not None
 
     @property
+    def is_conversation(self) -> bool:
+        """A Claude session you talked to yourself. Those can be resumed for as long as they are saved."""
+        return self.source is Source.CLAUDE and not self.is_subagent and bool(self.last_prompt)
+
+    @property
+    def closed(self) -> bool:
+        """Nothing runs it any more, but it can be resumed."""
+        return self.is_conversation and not self.pid
+
+    @property
     def plan(self) -> str | None:
         """The plan file this session is working through, if it is working through one.
 
@@ -261,21 +274,21 @@ class Agent:
     def _lead(self) -> str | None:
         """The few words saying what this session is about.
 
-        The live title first, because it is the only one that keeps up with the work. Claude
-        Code's own title describes how the conversation opened, which is still better than a
-        plan inferred from how often a filename comes up.
+        Claude Code's own name first, so a session is called the same here as there. Without one,
+        a title written about the work beats a plan inferred from how often a filename comes up.
         """
-        return self.live_title or self.title or plan_topic(self.plan)
+        return self.title or self.live_title or plan_topic(self.plan)
 
     def display_name(self) -> str:
-        """What to call this agent everywhere in the UI: what it is doing, and where.
+        """What to call this agent everywhere in the UI.
 
-        The branch goes after the topic when it says something about the work. A default
+        Its given name as it is: the user's, or else Claude Code's. Without one, what it is doing
+        and where. The branch goes after the topic when it says something about the work. A default
         branch does not - most sessions sit on one - so it is left off rather than making
         every other name end in `- main`.
         """
-        if self.custom_title:
-            return self.custom_title
+        if given := self.custom_title or self.title:
+            return given
         lead = self._lead()
         branch = self.git_branch if self.git_branch not in DEFAULT_BRANCHES else None
         if lead:
@@ -294,8 +307,6 @@ class Agent:
         gist = prompt_gist(self.last_prompt)
         if gist and gist != lead:
             return gist
-        if self.title and self.title != lead:
-            return self.title
         return f"{self.agent_type} subagent" if self.agent_type else None
 
     @property
@@ -356,6 +367,7 @@ class Agent:
             "waitingInferred": self.waiting_inferred,
             "waitingReason": self.waiting_reason,
             "unread": self.unread,
+            "closed": self.closed,
             "why": self.why(),
         }
 
@@ -398,23 +410,26 @@ class World:
     def listed(self) -> list[tuple[Agent, Group]]:
         """Every agent with its group, in the order all views show them.
 
-        Groups first, then whoever arrived first, so a row keeps its place while its agent
-        flips between thinking and working. Sleeping goes newest first instead. Subagents
-        follow their parent and count towards its group, because views fold them away and a
-        question from one must not get lost in there.
+        Groups first, then last active first. Those in the middle of a turn are active now, so they
+        lead, newest session first. They are not told apart by their last event: with two at work it
+        changes hands every second, and so would their rows.
+
+        Subagents follow their parent and count towards its group, because views fold them away and
+        a question from one must not get lost in there. Leftovers are not listed: no prompt was ever
+        sent and no process is behind them, as after `/clear`.
         """
         order = list(Group)
         top = []
         for agent in self.agents.values():
-            if agent.parent_session_id in self.agents:
+            if agent.parent_session_id in self.agents or not (agent.last_prompt or agent.pid):
                 continue
             group = Group.NEEDS_YOU if self.is_waiting(agent) else agent.group
-            age = agent.last_event_at if group is Group.SLEEPING else agent.spawned_at
-            key = -age.timestamp() if group is Group.SLEEPING else age.timestamp()
-            top.append((order.index(group), key, agent.session_id, agent, group))
+            now = agent.state in MID_TURN
+            active = agent.spawned_at if now else agent.last_event_at
+            top.append((order.index(group), not now, -active.timestamp(), agent.session_id, agent, group))
 
         out: list[tuple[Agent, Group]] = []
-        for *_, agent, group in sorted(top, key=lambda row: row[:3]):
+        for *_, agent, group in sorted(top, key=lambda row: row[:4]):
             out.append((agent, group))
             out += [(c, group) for c in sorted(self.children(agent.session_id), key=lambda c: c.spawned_at)]
         return out

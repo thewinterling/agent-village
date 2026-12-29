@@ -98,6 +98,10 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
     async def world() -> JSONResponse:
         return JSONResponse(village.snapshot())
 
+    @app.get("/api/sessions")
+    async def sessions() -> JSONResponse:
+        return JSONResponse({"sessions": village.sessions()})
+
     @app.get("/api/agents/{session_id}")
     async def agent_detail(session_id: str) -> JSONResponse:
         data = village.detail(session_id)

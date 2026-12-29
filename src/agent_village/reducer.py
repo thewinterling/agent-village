@@ -41,12 +41,16 @@ class ReducerConfig:
     #: Move finished agents out of the cafe so it doesn't fill up with the morning's sessions.
     #: They go to bed rather than home: a day's work stays on the map, just out of the way.
     done_to_hotel_s: float = 3600.0
-    #: Any agent silent this long is presumed dead even without a SessionEnd. This is also what
-    #: finally empties the hotel, so what you can see is the last day's work and no more.
+    #: Any subagent or Cursor agent silent this long is presumed dead even without a SessionEnd.
+    #: Claude sessions have no such limit: they stay for as long as Claude Code keeps them.
     stale_to_gone_s: float = 86400.0
 
 
 DEFAULT_CONFIG = ReducerConfig()
+
+#: What a session is called or linked to. Nothing the agent does, and often without a time of its own,
+#: so it does not count as the last time the session was active.
+_LABEL_KINDS = frozenset({EventKind.TITLE, EventKind.LIVE_TITLE, EventKind.RENAME, EventKind.PR_LINK})
 
 #: Events that prove the agent is alive and therefore clear an *inferred* waiting guess.
 _ACTIVITY_KINDS = frozenset(
@@ -63,6 +67,9 @@ _ACTIVITY_KINDS = frozenset(
     }
 )
 
+
+#: Why a session ended when it lives on under another id. The old one would be a second copy.
+MOVED = "continued in another session"
 
 #: States an agent is in once its turn is over.
 _FINISHED = frozenset({AgentState.DONE, AgentState.FAILED, AgentState.SLEEPING})
@@ -108,6 +115,13 @@ def _finish(agent: Agent, state: AgentState, ts: datetime, **fields) -> Agent:
     return _set_state(agent, state, ts, unread=not agent.is_subagent, open_tools=(), current_tool=None, **fields)
 
 
+def close(agent: Agent, ts: datetime, reason: str | None) -> Agent:
+    """Its process is gone. A conversation goes to sleep, because it can be resumed. The rest leaves."""
+    if not agent.is_conversation or reason == MOVED:
+        return _set_state(agent, AgentState.GONE, ts, waiting_reason=reason)
+    return _set_state(agent, AgentState.SLEEPING, ts, waiting_reason=reason, pid=None, open_tools=(), current_tool=None)
+
+
 def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
     """Fold in the slow-moving descriptive fields that any event may carry.
 
@@ -119,7 +133,7 @@ def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
     """
     return replace(
         agent,
-        last_event_at=max(agent.last_event_at, event.ts),
+        last_event_at=agent.last_event_at if event.kind in _LABEL_KINDS else max(agent.last_event_at, event.ts),
         cwd=event.cwd or agent.cwd,
         git_branch=event.git_branch or agent.git_branch,
         model=event.model or agent.model,
@@ -127,7 +141,8 @@ def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
         pid=event.pid if event.pid is not None else agent.pid,
         agent_type=event.agent_type or agent.agent_type,
         parent_session_id=event.parent_session_id or agent.parent_session_id,
-        title=event.title or agent.title,
+        # A live title is ours, and must not pass for the name Claude Code gave the session.
+        title=agent.title if event.kind is EventKind.LIVE_TITLE else event.title or agent.title,
     )
 
 
@@ -235,7 +250,7 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             agent = _set_state(agent, AgentState.DONE, ts, unread=False, open_tools=(), current_tool=None)
 
         case EventKind.SESSION_END:
-            agent = _set_state(agent, AgentState.GONE, ts, waiting_reason=event.reason)
+            agent = replace(close(agent, ts, event.reason), unread=False)  # you closed it, so you were there
 
         case EventKind.PROMPT_SUBMIT:
             agent = _set_state(
@@ -388,7 +403,7 @@ def _tick_agent(agent: Agent, now: datetime, config: ReducerConfig) -> Agent:
 
     silent_s = (now - agent.last_event_at).total_seconds()
 
-    if silent_s > config.stale_to_gone_s:
+    if silent_s > config.stale_to_gone_s and (agent.source is not Source.CLAUDE or agent.is_subagent):
         return _set_state(agent, AgentState.GONE, now, waiting_reason="stale")
 
     # Cursor cannot tell us it is waiting, so mid-turn silence is the only clue. `WORKING`

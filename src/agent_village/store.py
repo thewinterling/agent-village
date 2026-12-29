@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS transitions (
     from_state  TEXT,
     to_state    TEXT NOT NULL,
     name        TEXT,
-    repo        TEXT
+    repo        TEXT,
+    reason      TEXT
 );
 CREATE INDEX IF NOT EXISTS transitions_ts ON transitions(ts);
 
@@ -79,6 +80,8 @@ class HistoryStore:
         for column in ("tokens_in", "tokens_out"):
             if column not in have:
                 cur.execute(f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+        if "reason" not in {row["name"] for row in cur.execute("PRAGMA table_info(transitions)")}:
+            cur.execute("ALTER TABLE transitions ADD COLUMN reason TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -116,7 +119,7 @@ class HistoryStore:
     def record_transition(self, agent: Agent, previous: AgentState | None) -> None:
         with closing(self._conn.cursor()) as cur:
             cur.execute(
-                "INSERT INTO transitions (ts, session_id, from_state, to_state, name, repo) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO transitions (ts, session_id, from_state, to_state, name, repo, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     agent.state_since.isoformat(),
                     agent.session_id,
@@ -124,9 +127,19 @@ class HistoryStore:
                     str(agent.state),
                     agent.display_name(),
                     agent.repo,
+                    (agent.waiting_reason or "ended") if agent.state is AgentState.GONE else None,
                 ),
             )
         self._conn.commit()
+
+    def departed(self) -> set[str]:
+        """Sessions that were dismissed or ended, and have done nothing since.
+
+        Rows without a reason are from before closed sessions were kept, when closing one looked the
+        same as dismissing it. Those come back.
+        """
+        rows = self._conn.execute("SELECT session_id, to_state, reason, MAX(id) FROM transitions GROUP BY session_id")
+        return {row["session_id"] for row in rows if row["to_state"] == AgentState.GONE and row["reason"]}
 
     def recent_transitions(self, limit: int = 500) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:

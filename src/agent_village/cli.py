@@ -24,7 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8847)
     parser.add_argument("--spool", type=Path, default=DEFAULT_SPOOL)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
-    parser.add_argument("--backfill-hours", type=float, default=12.0)
+    parser.add_argument("--backfill-hours", type=float, help="only look this far back for sessions (default: all)")
     parser.add_argument("--no-history", action="store_true", help="run without the SQLite log")
     parser.add_argument(
         "--no-live-titles",
@@ -39,10 +39,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)-7s %(name)s  %(message)s",
     )
 
+    limit = {} if args.backfill_hours is None else {"backfill_within": timedelta(hours=args.backfill_hours)}
     config = VillageConfig(
         spool_dir=args.spool,
         db_path=args.db,
-        backfill_within=timedelta(hours=args.backfill_hours),
+        **limit,
         enable_history=not args.no_history,
         titler=TitlerConfig(enabled=not args.no_live_titles),
     )

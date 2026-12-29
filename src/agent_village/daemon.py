@@ -13,11 +13,22 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .control import ControlConfig, Refused, send_prompt, stop, why_not_promptable, why_not_stoppable
+from .control import (
+    ControlConfig,
+    Refused,
+    capture_pane,
+    reported_status,
+    running_sessions,
+    send_prompt,
+    stop,
+    why_not_promptable,
+    why_not_stoppable,
+)
 from .identity import appearance
 from .models import (
     GROUP_STYLE,
     MAX_CUSTOM_TITLE,
+    MID_TURN,
     Agent,
     AgentState,
     EventKind,
@@ -27,16 +38,19 @@ from .models import (
     World,
     utcnow,
 )
-from .reaper import ReaperConfig, dead_sessions
-from .reducer import ReducerConfig, apply, tick
+from .reaper import ReaperConfig, dead_sessions, process_gone
+from .reducer import ReducerConfig, apply, close, tick
+from .screen import Line, parse_ansi
 from .spool import DEFAULT_SPOOL, SpoolReader
 from .store import DEFAULT_DB, HistoryStore
 from .titling import Titler, TitlerConfig
 from .transcript import (
+    is_automated,
+    original_folder,
     read_claude_enrichment,
     recent_claude_transcripts,
     recent_cursor_transcripts,
-    session_narrative,
+    session_screen,
     summarise_claude,
     summarise_cursor,
     summary_to_events,
@@ -51,13 +65,36 @@ DEFAULT_ACCOUNTS = DEFAULT_DB.with_name("accounts.json")
 ANSWER_IT_THERE = "It is waiting for an answer in its own terminal, and a prompt sent now could answer it by accident."
 
 
+#: How long a status Claude Code reports has to stand before it counts. See `_heed_reported_status`.
+STATUS_SETTLES = timedelta(seconds=2)
+
+#: What Claude Code does with nobody there: remind you of a finished turn, compact an idle session,
+#: and write to its transcript about it.
+_BY_ITSELF = frozenset(
+    {
+        EventKind.COMPLETED,
+        EventKind.COMPACT_START,
+        EventKind.COMPACT_END,
+        EventKind.SESSION_END,
+        EventKind.TITLE,
+        EventKind.LIVE_TITLE,
+        EventKind.RENAME,
+        EventKind.PR_LINK,
+        EventKind.PLAN,
+        EventKind.USAGE,
+    }
+)
+
+
 @dataclass(frozen=True, slots=True)
 class VillageConfig:
     spool_dir: Path = DEFAULT_SPOOL
     db_path: Path = DEFAULT_DB
     poll_interval_s: float = 0.25
-    #: How far back to look for sessions that were already running when the daemon started.
-    backfill_within: timedelta = timedelta(hours=12)
+    #: How far back to look for Claude sessions: all of them. Claude Code decides when one is too old.
+    backfill_within: timedelta = timedelta(days=36500)
+    #: The same for Cursor agents, which cannot be resumed from here, so only recent ones are of use.
+    cursor_backfill_within: timedelta = timedelta(hours=12)
     #: How long a departed avatar lingers so the client can animate the exit.
     departure_grace: timedelta = timedelta(seconds=15)
     #: How often to re-read transcripts for titles, token counts and merge request links.
@@ -96,11 +133,14 @@ class Village:
         self.spool = SpoolReader(self.config.spool_dir)
         self.store = HistoryStore(self.config.db_path) if self.config.enable_history else None
         self._known_states: dict[str, AgentState] = {}
+        #: Sessions that were dismissed or ended, as they were if that is known. Only something new
+        #: brings them back, but search still finds them.
+        self._departed: dict[str, Agent | None] = {}
         #: Byte offset already consumed from each Claude transcript. Only ever moves forward.
         self._enrich_offsets: dict[Path, int] = {}
-        #: Parsed session narratives, keyed by session and stamped with the transcript's
+        #: Transcripts drawn as chat, keyed by session and stamped with the transcript's
         #: size and mtime so a growing file is re-read and a finished one is not.
-        self._narratives: dict[str, tuple[tuple[int, float], list[dict]]] = {}
+        self._screens: dict[str, tuple[tuple[int, float], list[Line]]] = {}
         self._last_enrich: datetime | None = None
         #: The last name each session was given by `/rename` in Claude Code. See `_changed_names`.
         self._claude_names: dict[str, str] = {}
@@ -123,15 +163,20 @@ class Village:
         events: list[VillageEvent] = []
         within = self.config.backfill_within
 
+        # shortcut: reads every transcript in full before the daemon answers, about 7 s for 150 of
+        # them. Move it to a thread that fills in the old ones if a restart takes too long.
         for path in recent_claude_transcripts(within):
+            if is_automated(path):
+                continue
             summary = summarise_claude(path)
             if summary and summary.session_id:
-                events.extend(summary_to_events(summary))
                 enriched, offset = read_claude_enrichment(path, 0)
+                if not any(event.kind is EventKind.SESSION_END for event in enriched):
+                    events.extend(summary_to_events(summary))  # these say it is still around
                 events.extend(self._changed_names(self._take_owners(enriched)))
                 self._enrich_offsets[path] = offset
 
-        for path in recent_cursor_transcripts(within):
+        for path in recent_cursor_transcripts(min(within, self.config.cursor_backfill_within)):
             summary = summarise_cursor(path)
             if summary and summary.session_id:
                 events.extend(summary_to_events(summary))
@@ -139,9 +184,21 @@ class Village:
         events.sort(key=lambda e: e.ts)
         for event in events:
             self.world = apply(self.world, event, self.config.reducer)
+        # Hooks report the pid, but only with a session's next event. Until then it could not be typed at.
+        for session_id, pid in running_sessions(self.config.control).items():
+            if (agent := self.world.agents.get(session_id)) and not agent.pid:
+                self.world = self.world.with_agent(replace(agent, pid=pid))
+        for agent in list(self.world.agents.values()):
+            if agent.closed and agent.state is not AgentState.GONE:
+                self.world = self.world.with_agent(close(agent, agent.last_event_at, None))
         self._restore_custom_titles()
         self._restore_unread()
         self._record_backfilled_usage(events)
+        # Every recent transcript became an agent above, those of dismissed sessions included.
+        self._departed = dict.fromkeys(self.store.departed() if self.store else ())
+        for session_id in self._departed:
+            self._departed[session_id] = self.world.agents.get(session_id)
+            self.world = self.world.without_agent(session_id)
         self._sync_states(record=False)
         log.info("backfilled %d agents from %d events", len(self.world.agents), len(events))
         return len(self.world.agents)
@@ -227,24 +284,59 @@ class Village:
         events.extend(self._fresh_enrichment(now))
         events.extend(self._live_titles(now))
         for event in events:
+            if self._still_away(event):
+                continue
+            if known := self._departed.pop(event.session_id, None):
+                self.world = self.world.with_agent(known)
             self.world = apply(self.world, event, self.config.reducer)
+            if event.kind is EventKind.SESSION_END and self._was_automated(event):
+                self.world = self.world.without_agent(event.session_id)
         if events and self.store:
             self.store.record_events(events)
         self._keep_custom_titles(before)
 
+        self._heed_reported_status(now)
         self.world = tick(self.world, now, self.config.reducer)
 
         for session_id in dead_sessions(self.world, self.config.reaper):
-            agent = self.world.agents[session_id]
-            self.world = self.world.with_agent(
-                replace(agent, state=AgentState.GONE, state_since=now, waiting_reason="process_exited")
-            )
+            self.world = self.world.with_agent(close(self.world.agents[session_id], now, "process_exited"))
+        for agent in list(self.world.agents.values()):
+            asleep = agent.state is AgentState.SLEEPING and agent.source is Source.CLAUDE and not agent.is_subagent
+            if asleep and process_gone(agent, self.config.reaper):
+                self.world = self.world.with_agent(replace(agent, pid=None))
 
         self._sync_states()
         self._sync_unread()
         self._retire_departed(now)
         self.titler.start_due(self.world.agents.values(), now)
         return self.world is not before or bool(events)
+
+    def _was_automated(self, event: VillageEvent) -> bool:
+        path = transcript_for(event.session_id, event.source)
+        return path is not None and is_automated(path)
+
+    def _heed_reported_status(self, now: datetime) -> None:
+        """Notice what hooks do not tell: that you answered a question, or interrupted a turn.
+
+        Without this an approved command shows as waiting until it is done, and an interrupted turn
+        never ends. Claude Code writes both to its session file. Only news from after the agent's own
+        last change counts, and only once it has settled, since the hook for it may still be on its way.
+        """
+        busy = [a for a in self.world.agents.values() if a.source is Source.CLAUDE and a.state in MID_TURN]
+        if not busy:
+            return
+        reported = reported_status(self.config.control)
+        for agent in busy:
+            status, since = reported.get(agent.parent_session_id or agent.session_id, (None, now))
+            if since <= max(agent.state_since, agent.last_event_at) or (now - since) < STATUS_SETTLES:
+                continue
+            if status == "busy" and agent.state is AgentState.WAITING:
+                agent = replace(agent, state=AgentState.WORKING, state_since=since, waiting_reason=None)
+            elif status == "idle" and not agent.is_subagent:
+                agent = replace(agent, state=AgentState.DONE, state_since=since, open_tools=(), current_tool=None)
+            else:
+                continue
+            self.world = self.world.with_agent(agent)
 
     def _live_titles(self, now: datetime) -> list[VillageEvent]:
         """Titles the model has finished writing since the last poll, as events."""
@@ -279,7 +371,14 @@ class Village:
         self._last_enrich = now
 
         out: list[VillageEvent] = []
-        for path in recent_claude_transcripts(self.config.backfill_within):
+        paths = recent_claude_transcripts(self.config.backfill_within)
+        for path in self._enrich_offsets.keys() - set(paths):
+            if not path.exists():  # Claude Code cleaned it up, so there is nothing left to resume
+                del self._enrich_offsets[path]
+                self._departed.pop(path.stem, None)
+                if (agent := self.world.agents.get(path.stem)) and agent.closed:
+                    self.world = self.world.without_agent(path.stem)
+        for path in paths:
             offset = self._enrich_offsets.get(path, 0)
             events, new_offset = read_claude_enrichment(path, offset, fallback_ts=now)
             self._enrich_offsets[path] = new_offset
@@ -311,6 +410,13 @@ class Village:
             out.append(event)
         return out
 
+    def _still_away(self, event: VillageEvent) -> bool:
+        """Whether a session that was dismissed, or ended, stays away despite this event."""
+        agent = self.world.agents.get(event.session_id)
+        away = agent.state is AgentState.GONE if agent else event.session_id in self._departed
+        by_itself = event.kind in _BY_ITSELF or (event.kind is EventKind.SESSION_RESUME and event.reason == "compact")
+        return away and by_itself
+
     def _retire_departed(self, now: datetime) -> None:
         """Drop GONE agents, but only after a grace period.
 
@@ -320,8 +426,9 @@ class Village:
         for session_id, agent in list(self.world.agents.items()):
             if agent.state is AgentState.GONE and (now - agent.state_since) > self.config.departure_grace:
                 self.world = self.world.without_agent(session_id)
+                self._departed[session_id] = agent
                 self._known_states.pop(session_id, None)
-                self._narratives.pop(session_id, None)
+                self._screens.pop(session_id, None)
                 self.titler.forget(session_id)
 
     def _sync_states(self, record: bool = True) -> None:
@@ -348,10 +455,30 @@ class Village:
 
     def groups(self) -> list[dict]:
         """The groups in order, each with its title, colour and head count. Subagents are not counted."""
-        sizes = Counter(g for a, g in self.world.listed() if a.parent_session_id not in self.world.agents)
+        sizes = Counter(
+            g
+            for a, g in self.world.listed()
+            if a.parent_session_id not in self.world.agents and a.state is not AgentState.GONE
+        )
         return [
             {"id": str(g), "label": label, "colourOf": str(state), "count": sizes[g]}
             for g, (label, state) in ((g, GROUP_STYLE[g]) for g in Group)
+        ]
+
+    def sessions(self) -> list[dict]:
+        """Every session there is, for searching: the ones on show, then the dismissed, last active first."""
+        away = sorted((a for a in self._departed.values() if a and a.is_conversation), key=lambda a: a.last_event_at)
+        found = [a for a, _ in self.world.listed() if not a.is_subagent and a.state is not AgentState.GONE]
+        return [
+            {
+                "sessionId": a.session_id,
+                "name": a.display_name(),
+                "account": self._account(a),
+                "repo": a.repo,
+                "state": "dismissed" if a.state is AgentState.GONE or a.session_id in self._departed else str(a.state),
+                "lastEventAt": a.last_event_at.isoformat(),
+            }
+            for a in (*found, *reversed(away))
         ]
 
     def counts(self) -> dict[str, int]:
@@ -383,12 +510,16 @@ class Village:
         return series
 
     def detail(self, session_id: str) -> dict | None:
-        agent = self.world.agents.get(session_id)
+        agent = self.world.agents.get(session_id) or self._departed.get(session_id)
+        if agent and session_id not in self.world.agents and process_gone(agent, self.config.reaper):
+            agent = replace(agent, pid=None)  # closed since it was dismissed
         if agent is None:
             return None
         data = agent.to_dict()
         data["appearance"] = appearance(agent.session_id, agent.model)
         data["account"] = self._account(agent)
+        path = transcript_for(session_id, agent.source) if agent.closed else None
+        data["resumeFolder"] = (original_folder(path) if path else None) or agent.cwd
         data["resumeCommand"] = f"claude --resume {agent.session_id}" if agent.source is Source.CLAUDE else None
         # Shipped with the detail so the drawer can grey the Stop button out and say why,
         # instead of offering an action that is going to be refused.
@@ -398,18 +529,24 @@ class Village:
         no_prompt = self._why_not_promptable(agent)
         data["canPrompt"] = no_prompt is None
         data["promptBlockedReason"] = no_prompt
-        data["narrative"] = self._narrative(agent)
+        data["screen"] = self._screen(agent)
         if self.store:
             data["timeline"] = self.store.session_timeline(session_id)
         return data
 
-    def _narrative(self, agent: Agent) -> list[dict]:
-        """What the session got through, parsed from its transcript and cached.
+    def _screen(self, agent: Agent) -> dict:
+        """What the agent's terminal shows: its tmux pane when it has one, else its transcript.
 
-        Transcripts run to megabytes and the whole file has to be walked to pair prompts with
-        outcomes, which is too much to redo every time a drawer is reopened. Keyed on the
-        file's size and mtime, so a live session still re-reads the moment it grows.
+        The pane is exactly what Claude Code printed. The transcript is drawn in the same
+        layout, and cached: it runs to megabytes, too much to redo every time a drawer is
+        reopened. Keyed on the file's size and mtime, so a live session re-reads as it grows.
         """
+        pane = capture_pane(agent, self.config.control)
+        if pane is not None:
+            return {"source": "tmux", "lines": parse_ansi(pane)}
+        return {"source": "transcript", "lines": self._transcript_screen(agent)}
+
+    def _transcript_screen(self, agent: Agent) -> list[Line]:
         path = transcript_for(agent.session_id, agent.source)
         if path is None:
             return []
@@ -419,13 +556,13 @@ class Village:
             return []
 
         stamp = (stat.st_size, stat.st_mtime)
-        cached = self._narratives.get(agent.session_id)
+        cached = self._screens.get(agent.session_id)
         if cached and cached[0] == stamp:
             return cached[1]
 
-        turns = [turn.to_dict() for turn in session_narrative(agent.session_id, agent.source)]
-        self._narratives[agent.session_id] = (stamp, turns)
-        return turns
+        lines = session_screen(agent.session_id, agent.source)
+        self._screens[agent.session_id] = (stamp, lines)
+        return lines
 
     # -- control -----------------------------------------------------------------------
 

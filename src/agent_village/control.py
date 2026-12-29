@@ -18,10 +18,13 @@ Two distinct actions, often confused:
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import signal
 import subprocess
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -43,6 +46,8 @@ class ControlConfig:
     #: transcript is flushed and the session stays resumable.
     stop_signal: int = signal.SIGINT
     tmux: str = "tmux"
+    #: Where Claude Code notes each running process, as `<pid>.json` with its session id inside.
+    sessions_dir: Path = Path.home() / ".claude" / "sessions"
     #: Long enough for a real instruction, short enough that a runaway paste cannot be typed
     #: into somebody's terminal one keystroke at a time.
     max_prompt_chars: int = 2000
@@ -68,6 +73,50 @@ def process_comm(pid: int, config: ControlConfig = DEFAULT_CONTROL) -> str | Non
         return None
 
 
+def _session_records(config: ControlConfig) -> Iterator[dict]:
+    """What Claude Code notes about each of its processes."""
+    for path in config.sessions_dir.glob("*.json"):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            yield {**record, "pid": int(record["pid"]), "sessionId": record["sessionId"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # not ours to rely on: another version may write something else
+
+
+def running_sessions(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, int]:
+    """Session id to pid for every Claude process that is running now."""
+    return {
+        record["sessionId"]: record["pid"]
+        for record in _session_records(config)
+        if process_comm(record["pid"], config) in config.allowed_comms
+    }
+
+
+def reported_status(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, tuple[str, datetime]]:
+    """What each running session says it is doing (`busy`, `waiting` or `idle`), and since when."""
+    out = {}
+    for record in _session_records(config):
+        status, since = record.get("status"), record.get("statusUpdatedAt")
+        if isinstance(status, str) and isinstance(since, int | float):
+            out[record["sessionId"]] = (status, datetime.fromtimestamp(since / 1000, tz=UTC))
+    return out
+
+
+def background_job(session_id: str, config: ControlConfig = DEFAULT_CONTROL) -> str | None:
+    """What `claude attach` calls a session that runs in the background, or None when it does not."""
+    for record in _session_records(config):
+        if record["sessionId"] == session_id and record.get("kind") == "bg":
+            return record.get("jobId") if (config.proc_root / str(record["pid"])).exists() else None
+    return None
+
+
+def _is_background_service(pid: int, config: ControlConfig) -> bool:
+    try:
+        return (config.proc_root / str(pid) / "cmdline").read_bytes().split(b"\0")[1:2] == [b"daemon"]
+    except OSError:
+        return False
+
+
 def why_not_stoppable(agent: Agent, config: ControlConfig = DEFAULT_CONTROL) -> str | None:
     """None when the agent can be stopped, otherwise a sentence saying why not."""
     if agent.source is not Source.CLAUDE:
@@ -85,6 +134,11 @@ def why_not_stoppable(agent: Agent, config: ControlConfig = DEFAULT_CONTROL) -> 
         return "That process has already exited."
     if comm not in config.allowed_comms:
         return f"pid {agent.pid} is now {comm!r}, not an agent. Refusing to signal it."
+    if _is_background_service(agent.pid, config):
+        return (
+            "This session runs in the background, and its process is the service shared by all of those. "
+            f"Stop it with: claude stop {agent.session_id[:8]}"
+        )
     return None
 
 
@@ -190,6 +244,30 @@ def send_prompt(agent: Agent, text: str, config: ControlConfig = DEFAULT_CONTROL
         if done.returncode != 0:
             raise Refused(f"tmux refused the keystrokes: {done.stderr.strip() or done.returncode}")
     return pane
+
+
+#: How far back into the pane's scrollback a capture reaches.
+CAPTURE_LINES = 3000
+
+
+def capture_pane(agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, run=subprocess.run) -> str | None:
+    """What the agent's terminal shows, escape codes included, or None without a pane.
+
+    The same checks as prompting: only a live Claude process gets its pane read, so a recycled
+    pid never shows a stranger's terminal and a subagent never passes off its parent's as its own.
+    """
+    if why_not_promptable(agent, config, run=run) is not None:
+        return None
+    assert agent.pid is not None  # why_not_promptable rejects a missing pid
+    pane = pane_for_pid(agent.pid, config, run=run)
+    if pane is None:
+        return None
+    argv = [config.tmux, "capture-pane", "-p", "-e", "-J", "-t", pane, "-S", f"-{CAPTURE_LINES}"]
+    try:
+        done = run(argv, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
 
 
 def flatten_prompt(text: str) -> str:

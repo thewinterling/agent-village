@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from agent_village.adapters import parse_spool_line
-from agent_village.models import AgentState, Source, World
+from agent_village.models import AgentState, EventKind, Source, VillageEvent, World
 from agent_village.reducer import ReducerConfig, apply, tick
 from conftest import at, claude_line, cursor_line
 
@@ -401,10 +401,15 @@ class TestTick:
         woken = play(claude_line("UserPromptSubmit", at(7300), prompt="one more"), world=world)
         assert only(woken).state is AgentState.THINKING
 
-    def test_the_hotel_empties_after_a_day_so_it_holds_one_day_of_work(self):
+    def test_a_claude_session_stays_for_as_long_as_it_can_be_resumed_and_a_cursor_agent_for_a_day(self):
         config = ReducerConfig(done_to_hotel_s=3600, stale_to_gone_s=86400)
-        world = tick(play(claude_line("Stop", at(0))), at(7200), config)
-        assert only(tick(world, at(86400 + 60), config)).state is AgentState.GONE
+        for line, after_a_day in (
+            (claude_line("Stop", at(0)), AgentState.SLEEPING),
+            (cursor_line("stop", at(0), status="completed"), AgentState.GONE),
+        ):
+            world = tick(play(line), at(7200), config)
+            assert only(world).state is AgentState.SLEEPING
+            assert only(tick(world, at(86400 + 60), config)).state is after_a_day
 
     def test_tick_is_idempotent(self):
         world = play(claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
@@ -415,6 +420,28 @@ class TestTick:
     def test_tick_never_resurrects_the_departed(self):
         world = play(claude_line("SessionEnd", at(0)))
         assert only(tick(world, at(99999))).state is AgentState.GONE
+
+
+class TestClosing:
+    """Closing a session only puts it to sleep: it can be resumed."""
+
+    def test_a_closed_conversation_goes_to_sleep_and_counts_as_read(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), prompt="go"),
+            claude_line("Stop", at(1)),
+            claude_line("SessionEnd", at(2), reason="prompt_input_exit"),
+        )
+        agent = only(world)
+        assert (agent.state, agent.closed, agent.unread, agent.pid) == (AgentState.SLEEPING, True, False, None)
+
+    def test_resuming_it_wakes_it_up(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), prompt="go"),
+            claude_line("SessionEnd", at(1), reason="other"),
+            claude_line("SessionStart", at(2), source="resume", pid=77),
+        )
+        agent = only(world)
+        assert (agent.state, agent.closed, agent.last_prompt) == (AgentState.DONE, False, "go")
 
 
 class TestGroups:
@@ -433,8 +460,8 @@ class TestGroups:
             world=world,
         )
         assert self.listed(world) == [
-            ("unread", "needs_you"),
             ("asking", "needs_you"),
+            ("unread", "needs_you"),
             ("busy", "working"),
             ("idle", "idle"),
             ("old", "sleeping"),
@@ -448,6 +475,30 @@ class TestGroups:
         before = self.listed(world)
         world = play(claude_line("PreToolUse", at(2), session_id="first", tool_name="Bash"), world=world)
         assert self.listed(world) == before
+
+    def test_the_last_active_session_comes_first(self):
+        world = play(
+            claude_line("SessionStart", at(0), session_id="morning", source="resume"),
+            claude_line("SessionStart", at(1), session_id="noon", source="resume"),
+            claude_line("SessionStart", at(2), session_id="morning", source="resume"),
+        )
+        assert [sid for sid, _ in self.listed(world)] == ["morning", "noon"]
+
+    def test_two_that_work_at_once_are_sorted_by_age_the_newest_first(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), session_id="one", prompt="go"),
+            claude_line("UserPromptSubmit", at(1), session_id="two", prompt="go"),
+            claude_line("PreToolUse", at(5), session_id="one", tool_name="Bash"),
+        )
+        assert [sid for sid, _ in self.listed(world)] == ["two", "one"]
+
+    def test_a_leftover_with_no_prompt_and_no_process_is_hidden(self):
+        world = play(
+            claude_line("SessionStart", at(0), session_id="leftover", pid=None),
+            claude_line("SessionStart", at(1), session_id="fresh"),
+            claude_line("UserPromptSubmit", at(2), session_id="old", pid=None, prompt="fix it"),
+        )
+        assert {sid for sid, _ in self.listed(world)} == {"fresh", "old"}
 
     def test_an_unread_result_still_needs_you_after_it_falls_asleep(self):
         world = tick(play(claude_line("Stop", at(0))), at(8000))
@@ -497,3 +548,12 @@ class TestSourceTagging:
         world = play(claude_line("Stop", at(0)), cursor_line("stop", at(0), status="completed"))
         sources = {a.source for a in world.agents.values()}
         assert sources == {Source.CLAUDE, Source.CURSOR}
+
+
+class TestLastActive:
+    @pytest.mark.parametrize("kind", [EventKind.TITLE, EventKind.LIVE_TITLE, EventKind.RENAME, EventKind.PR_LINK])
+    def test_being_named_or_linked_is_not_activity(self, kind):
+        """Title records carry no time of their own, so a restart would make every session look fresh."""
+        said = VillageEvent(Source.CLAUDE, "s", EventKind.PROMPT_SUBMIT, at(0), text="go")
+        named = VillageEvent(Source.CLAUDE, "s", kind, at(600), title="Shop fix", text="Shop fix", pr_url="https://x/1")
+        assert only(apply(apply(World(), said), named)).last_event_at == at(0)

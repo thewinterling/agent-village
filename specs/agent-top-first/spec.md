@@ -1,6 +1,6 @@
 # agent-top as the main window
 
-Status: ready-for-agent
+Status: resolved
 
 Terms are defined in `GLOSSARY.md`.
 
@@ -14,7 +14,7 @@ It is for one user on one machine. It stays a client of `villaged`, and says how
 
 The daemon decides groups, order, unread and colours and sends them. Views do not keep their own copies.
 
-- **Groups, in order:** Needs you, Working, Idle, Sleeping (collapsed). Rows keep their place within a group.
+- **Groups, in order:** Needs you, Working, Idle, Sleeping (collapsed). Within a group the last active one is on top, and those that are working keep their place.
 - **Needs you:** `waiting`, or finished or failed and unread.
 - **Unread:** set when a turn finishes or fails. Cleared when the agent is opened in any view, when it gets a new prompt, or if it finishes while open and focused. Selecting a row does not clear it. Survives a daemon restart.
 - **`blocked` becomes `failed`** and means a failed turn only. It has no 2 minute decay. A failed tool call only shows in the tool history. Old history rows must still read correctly.
@@ -25,25 +25,26 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 - **Reason:** views show why an agent waits or failed.
 - **Prompt safety:** the daemon refuses a prompt while the agent is `waiting`, so a prompt such as `1` cannot answer a permission prompt.
 
+- **What hooks do not tell:** the status Claude Code writes about each running session ends `waiting` as soon as you answer, and ends an interrupted turn.
+
 ## Sessions
 
 - Every Claude session with a saved transcript is resumable from `agent-top`. The village adds no time limit. Claude Code's own cleanup decides when a session is gone.
 - Closing a session moves it to Sleeping instead of removing it.
-- The list shows as many sleeping sessions as fit, newest first. `/` searches all sessions by name, including those not shown and dismissed ones.
-- `enter` on a closed session resumes it in its original folder, in a new tmux window.
-- `n` starts a session: pick a recent folder or type a path. Claude starts there in a new tmux window with the normal settings.
+- The list shows as many sleeping sessions as fit, newest first. `alt+/` searches all sessions by name, including those not shown and dismissed ones.
+- Opening a closed session shows its chat, and `enter` there resumes it in its original folder, in a new tmux window.
+- `alt+n` starts a session: pick a recent folder or type a path. Claude starts there in a new tmux window with the normal settings.
 - Subagents and automated runs (`claude -p`, such as the live title calls) do not become sleeping sessions.
 
 ## agent-top
 
-- Runs inside tmux. List on the left (about 60 columns), session on the right.
+- From 140 columns on: list on the left (about 60 columns), session on the right.
 - A row shows name, state age and repo. Model and tokens move to the details.
-- **The right side is the session's real tmux pane**, swapped in. A placeholder sits in its own window meanwhile. The pane goes back on switching or quitting, and on the next start after a crash.
+- **The right side is the session's own terminal**, drawn live and typed into directly. See `docs/adr/0001-draw-the-session-in-agent-top.md`. In a narrower window it takes the place of the list.
 - Agents without a pane (subagents, closed sessions, sessions outside tmux, Cursor) show the details view, with the reason they cannot be typed into. It gains cwd, permission mode, recent tools and files touched.
-- **Keys:** arrows select, `enter` opens and focuses, `Alt+a` returns to the list, `Alt+n` goes to the next agent in Needs you. Rename, stop and dismiss stay. `p` goes.
+- **Keys:** `alt` marks a key as agent-top's own. `alt+a` goes to the next agent in Needs you. The README has the full table. `p` goes.
 - **Alerts:** one terminal bell when an agent enters Needs you, unless it is open and focused. The count shows in the tmux window name. A key mutes the bell.
-- Usage shrinks to one line: tokens and turns today.
-- Turn times are shown in local time. They are UTC today.
+- The usage chart is hidden until `alt+u`.
 
 ## Browser
 
@@ -55,9 +56,9 @@ Consistency only.
 
 ## Build order
 
-1. **Test the real pane** with a real Claude session: permission prompts, resizing, `Alt+a` / `Alt+n`, putting the pane back, recovery after a crash. If it fails, reopen that decision before step 3. If it passes, write `docs/adr/0001-show-the-real-tmux-pane.md`.
+1. **Test the real pane** with a real Claude session. It passed, but the drawn terminal that came with #18 was chosen instead. See `docs/adr/0001-draw-the-session-in-agent-top.md`.
 2. **Shared rules** in the daemon and all three views, with the local time fix and prompt safety.
-3. **The new agent-top:** layout, real pane, keys, alerts.
+3. **The new agent-top:** layout, live terminal, keys, alerts.
 4. **Sessions:** keep closed ones, search, resume, start.
 
 ## Tests
@@ -66,7 +67,7 @@ Existing tests cover behaviour this spec changes on purpose: `blocked` and its d
 
 ## Out of scope
 
-New Cursor features, a chat view drawn by agent-top, running without the daemon, worktree or model choice when starting a session, new browser features, packaging for other users.
+New Cursor features, running without the daemon, worktree or model choice when starting a session, new browser features, packaging for other users.
 
 ## Facts this rests on
 
@@ -74,5 +75,4 @@ Checked on 2026-12-29.
 
 - 147 saved Claude sessions, the oldest 30 days. 137 have a title and 10 do not. Reading all of them took about 2 seconds.
 - 6 to 18 Claude sessions prompted on most workdays, against up to 237 tracked agents.
-- The real pane works with Claude Code 2.1.358, see `docs/adr/0001-show-the-real-tmux-pane.md`. Step 1 is done.
 - A prompt sent while a permission prompt is open: ordinary text is queued and the permission prompt stays open, but a prompt of just `1` approves it.

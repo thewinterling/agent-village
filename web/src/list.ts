@@ -22,6 +22,7 @@ export function visibleGroups(
   unfolded: Unfolded,
   selected: string | null,
 ): { group: Group; rows: Agent[] }[] {
+  agents = agents.filter((a) => a.state !== "gone"); // dismissed, and only here to be seen leaving the village
   const ids = new Set(agents.map((a) => a.sessionId));
   const shown = (a: Agent): boolean => {
     if (a.sessionId === selected) return true;
