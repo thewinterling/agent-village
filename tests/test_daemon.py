@@ -324,6 +324,12 @@ class TestKeptSessions:
         detail = self.started(config).detail("s1")
         assert (detail["closed"], detail["cwd"], detail["resumeFolder"]) == (True, "/work/shop/api", "/work/shop")
 
+    def test_its_details_come_without_the_screen_when_asked(self, projects, config):
+        conversation(projects, "s1")
+        village = self.started(config)
+        assert village.detail("s1")["screen"]["lines"]
+        assert "screen" not in village.detail("s1", screen=False)
+
     def test_one_that_claude_code_cleaned_up_is_gone(self, projects, config):
         path = conversation(projects, "s1")
         village = self.started(config)

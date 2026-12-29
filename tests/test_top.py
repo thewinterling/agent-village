@@ -371,7 +371,8 @@ class FakeDaemon:
             return {"agents": self.agents, "groups": [group(g, n) for g, n in sizes.items()]}
         return {"sessions": self.sessions} if path == "/api/sessions" else {}
 
-    def detail(self, sid):
+    def detail(self, sid, screen=True):
+        self.asked_for_screen = screen
         return {
             "sessionId": sid,
             "name": sid,
@@ -861,6 +862,34 @@ def test_the_preview_is_faded_until_you_open_the_chat(app, monkeypatch):
     drawn.clear()
     app.draw()
     assert set(drawn) == {None}
+
+
+class TestPreview:
+    """In the list, the selected agent's pane is read directly, as in an open chat."""
+
+    def test_it_shows_what_the_pane_shows_now(self, app, pane):
+        app.draw()
+        pane.frame = Frame([[{"t": "● just printed"}]])
+        app.draw()
+        app.screen.find("● just printed")
+        assert app.daemon.asked_for_screen is False, "nor does the daemon read it a second time"
+        assert (app.terminal, pane.sent, pane.size) == (None, b"", None), "it is only looked at"
+
+    def test_an_agent_without_a_pane_is_shown_by_the_daemon(self, app):
+        app.daemon.lines = [[{"t": "● from the transcript"}]]
+        press(app, DOWN)
+        app.poll()
+        app.draw()
+        app.screen.find("● from the transcript")
+
+    def test_when_the_pane_closes_the_daemon_takes_over(self, app, pane, monkeypatch):
+        app.daemon.lines = [[{"t": "● what is left"}]]
+        pane.alive = False
+        monkeypatch.setattr(top.Terminal, "open", lambda pid: None)
+        app.draw()
+        app.poll()
+        app.draw()
+        app.screen.find("● what is left")
 
 
 class TestAWideWindow:

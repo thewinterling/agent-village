@@ -131,8 +131,10 @@ class Daemon:
     def act(self, session_id: str, action: str, payload: dict | None = None) -> Any:
         return self.post(f"/api/agents/{urllib.request.quote(session_id, safe='')}/{action}", payload)
 
-    def detail(self, session_id: str) -> dict:
-        return self.get(f"/api/agents/{urllib.request.quote(session_id, safe='')}")
+    def detail(self, session_id: str, screen: bool = True) -> dict:
+        return self.get(
+            f"/api/agents/{urllib.request.quote(session_id, safe='')}" + ("" if screen else "?screen=false")
+        )
 
 
 # -- what goes on screen, kept free of curses so it can be tested ---------------------------
@@ -474,6 +476,8 @@ class Top:
         #: was when scrolling up began, so the text holds still while you read.
         self.terminal: Terminal | None = None
         self.history: list[Line] = []
+        #: The selected agent's pane while you are in the list. It is only looked at, never typed into.
+        self.preview: Terminal | None = None
         self.alternate = False
         self.detail_h = 10
         #: The scroll position that shows the newest line, as of the last draw.
@@ -536,8 +540,9 @@ class Top:
                 pass  # keep the last series; the header already says the daemon is unreachable
         if self.selected not in (None, NEW) and not self.terminal and (force or now >= self._next_detail):
             self._next_detail = now + POLL_S
+            self.preview = None if self.focus_detail else self._terminal_of(self.current() or {})
             try:
-                self.detail = self.daemon.detail(self.selected)
+                self.detail = self.daemon.detail(self.selected, screen=self.preview is None)
             except RuntimeError as error:
                 self.detail = {"sessionId": self.selected, "name": "(unavailable)", "subtitle": str(error)}
 
@@ -808,7 +813,13 @@ class Top:
     def _detail(self, y: int, x: int, h: int, w: int) -> None:
         """The selected agent's drawer."""
         if self.detail:
-            lines = detail_lines(self.detail, w)
+            detail = self.detail
+            if self.preview and not self.focus_detail:
+                if frame := self.preview.view():
+                    detail = {**detail, "screen": {"source": "tmux", "lines": frame.lines}}
+                else:
+                    self.preview, self._next_detail = None, 0  # it closed, so the daemon has to tell what is left
+            lines = detail_lines(detail, w)
         else:
             text = "alt + → asks for a folder and starts Claude there." if self.selected == NEW else "loading…"
             lines = [[{"t": text, **DIM}]]

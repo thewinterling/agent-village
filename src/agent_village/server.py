@@ -103,8 +103,8 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
         return JSONResponse({"sessions": village.sessions()})
 
     @app.get("/api/agents/{session_id}")
-    async def agent_detail(session_id: str) -> JSONResponse:
-        data = village.detail(session_id)
+    async def agent_detail(session_id: str, screen: bool = True) -> JSONResponse:
+        data = village.detail(session_id, screen)
         if data is None:
             return JSONResponse({"error": "no such agent"}, status_code=404)
         return JSONResponse(data)

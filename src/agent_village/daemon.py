@@ -509,7 +509,8 @@ class Village:
             top["name"] = agent.display_name() if agent else top["sessionId"][:8]
         return series
 
-    def detail(self, session_id: str) -> dict | None:
+    def detail(self, session_id: str, screen: bool = True) -> dict | None:
+        """Everything about one agent. Leave out `screen`, by far the slowest part, when you read its pane yourself."""
         agent = self.world.agents.get(session_id) or self._departed.get(session_id)
         if agent and session_id not in self.world.agents and process_gone(agent, self.config.reaper):
             agent = replace(agent, pid=None)  # closed since it was dismissed
@@ -529,7 +530,8 @@ class Village:
         no_prompt = self._why_not_promptable(agent)
         data["canPrompt"] = no_prompt is None
         data["promptBlockedReason"] = no_prompt
-        data["screen"] = self._screen(agent)
+        if screen:
+            data["screen"] = self._screen(agent)
         if self.store:
             data["timeline"] = self.store.session_timeline(session_id)
         return data
