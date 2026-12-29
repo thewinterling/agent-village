@@ -1029,7 +1029,7 @@ class Top:
             picked = max(0, min(picked, len(hits) - 1))
             self._found(text, at, hits, picked)
             key = self._key()
-            if key in ("\x1b", CTRL_C):
+            if key in ("\x1b", CTRL_C, ALT_LEFT):
                 return
             if key in ENTER:
                 if hits:
@@ -1062,7 +1062,7 @@ class Top:
             for i, line in enumerate([*field, "", *names, *blank, ""], start=1):
                 chosen = names and i == 3 + picked - top
                 s.addstr(y + i, x + 1, fit(" " + line, w - 2), curses.A_REVERSE if chosen else 0)
-            hint = "esc close   enter open   ↑↓ pick"
+            hint = "esc or alt+← close   enter open   ↑↓ pick"
             s.addstr(y + rows + 4, x + 1, fit(" " + hint, w - 2), curses.A_BOLD | self.colour.get("frame", 0))
             curses.curs_set(1)
             s.move(y + 1, x + 2 + cursor_x)

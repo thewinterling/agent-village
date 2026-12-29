@@ -994,11 +994,18 @@ class TestClosedSessions:
         app.screen.size = size
         app.screen.keys = ["\x1b"]
         press(app, FIND)
-        row = app.screen.find("esc close")
+        row = app.screen.find("esc or alt+← close")
         assert "╰" in app.screen.rows[row + 1], "on the last line of the popup"
-        assert "│ esc close   enter open" in app.screen.rows[row]
+        assert "│ esc or alt+← close   enter" in app.screen.rows[row]
         left = app.screen.rows[row].index("│ esc")
         assert not app.screen.rows[row - 1][left + 1 :].split("│")[0].strip(), "with nothing showing through above it"
+
+    def test_alt_left_closes_the_popup_and_keeps_the_open_chat(self, app, pane, resumed):
+        press(app, RIGHT)
+        app.screen.keys = ["o", "\x1b", *"[1;3D"]
+        app.type(FIND)
+        assert app.screen.keys == []
+        assert (app.selected, app.focus_detail, app.terminal) == ("a", True, pane)
 
     def test_the_results_are_picked_with_the_arrows_and_esc_leaves(self, app, resumed):
         app.screen.keys = [top.curses.KEY_DOWN, "\r"]
