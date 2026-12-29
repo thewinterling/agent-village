@@ -11,8 +11,9 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from .control import CAPTURE_LINES, DEFAULT_CONTROL, ControlConfig, pane_for_pid, process_comm
+from .control import CAPTURE_LINES, DEFAULT_CONTROL, RESUME_FLAG, ControlConfig, pane_for_pid, process_comm
 from .screen import Line, parse_ansi
 
 #: Bytes per `send-keys` call. tmux refuses messages over 16 KB, and each byte costs three there.
@@ -26,7 +27,7 @@ class Frame:
     lines: list[Line]
     cursor_y: int = 0
     cursor_x: int = 0
-    #: Claude Code's full-screen mode, which has no scrollback and pages by itself.
+    #: A full-screen program, which has no scrollback and pages by itself: opencode, or Claude Code's own mode.
     alternate: bool = False
     #: Somebody left the pane scrolled back in tmux, where it would swallow keys.
     copy_mode: bool = False
@@ -60,7 +61,7 @@ class Terminal:
 
     @classmethod
     def open(cls, pid: int, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run):
-        """The terminal of a running Claude process, or None when it is gone or not in tmux."""
+        """The terminal of a running agent, or None when it is gone or not in tmux."""
         if process_comm(pid, config) not in config.allowed_comms:
             return None
         pane = pane_for_pid(pid, config, run=run)
@@ -70,18 +71,18 @@ class Terminal:
     def start(
         cls,
         folder: str,
-        claude: str,
+        program: str,
         config: ControlConfig = DEFAULT_CONTROL,
         *,
         resume: str | None = None,
         run: Callable = subprocess.run,
     ):
-        """Claude in a tmux window of its own, or None when tmux will not have it. A new session, or `resume` an old one.
+        """An agent in a tmux window of its own, or None when tmux will not have it. A new session, or `resume` an old one.
 
-        The window opens in the background and closes when Claude exits. `claude` is started without
-        a shell in between, so the pane's process is the session's own.
+        The window opens in the background and closes when the `program` exits, which is the path of `claude`
+        or `opencode`. It is started without a shell in between, so the pane's process is the agent's own.
         """
-        what = (claude, "--resume", resume) if resume else (claude,)
+        what = (program, RESUME_FLAG[Path(program).name], resume) if resume else (program,)
         where = ("-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", folder, *what)
         # A window needs a running tmux to go into. Without one, the session brings its own.
         for command in ("new-window", "new-session"):
@@ -123,7 +124,7 @@ class Terminal:
             self._was = None
 
     def fit(self, width: int, height: int) -> None:
-        """Give Claude the size it is shown at, so its lines are not wrapped a second time.
+        """Give the agent the size it is shown at, so its lines are not wrapped a second time.
 
         Only while nobody looks at its window, and only when it has the window to itself. Looked at
         once a second, so going there yourself gives it its own size back.
@@ -164,10 +165,10 @@ class Terminal:
         return Frame(parse_ansi(text), y, x, bool(alternate), self._copy_mode)
 
     def send(self, data: bytes) -> bool:
-        """Type raw bytes into the pane. False when Claude is no longer the one reading them.
+        """Type raw bytes into the pane. False when the agent is no longer the one reading them.
 
-        Checked every time: once Claude exits the pane is a shell, and a prompt typed there is a
-        command. Ctrl-Z never goes through, because suspending Claude leaves the same shell.
+        Checked every time: once it exits the pane is a shell, and a prompt typed there is a
+        command. Ctrl-Z never goes through, because suspending it leaves the same shell.
         """
         if process_comm(self.pid, self.config) not in self.config.allowed_comms:
             return False

@@ -31,11 +31,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .control import background_job, running_sessions
+from .control import RESUME_FLAG, Refused, background_job, opencode_api, running_sessions
 from .screen import Line, nearest_256
 from .terminal import Frame, Terminal, WindowName, restore_sizes
 
-#: States in which Claude sits at its prompt with nothing to do.
+#: States in which an agent sits at its prompt with nothing to do.
 IDLE = ("done", "failed", "sleeping", "spawning")
 
 #: The one copy of the colours, shared with the web build.
@@ -44,21 +44,21 @@ STATE_COLOUR = {
     for state, colour in json.loads(Path(__file__).with_name("state_colours.json").read_text(encoding="utf-8")).items()
 }
 
-#: The list's last row, which starts a session instead of opening one. Selected like an agent.
+#: The list's last rows, which start a session instead of opening one, and what they start. Selected like an agent.
 NEW = "new"
-NEW_ROW = "+ new claude session"
+NEW_ROWS = {NEW: "claude", "new opencode": "opencode"}
 ACTION_KEYS = (
     "a needs you  / find  n new  r rename  s stop  d dismiss  z sleeping  e subagents  m mute  u usage  q quit"
 )
 LIST_KEYS = "alt + ↑↓ select  → open chat  " + ACTION_KEYS
 CHAT_KEYS = "alt + ← list  ↑↓ other agent  " + ACTION_KEYS
-#: What the keys without alt do in an open chat: they are Claude's, except for paging.
-LIVE_KEYS = "PgUp/PgDn scroll  the rest goes to Claude    " + CHAT_KEYS
+#: What the keys without alt do in an open chat: they are the agent's, except for paging.
+LIVE_KEYS = "PgUp/PgDn scroll  the rest goes to the agent    " + CHAT_KEYS
 SCROLLED_KEYS = "PgUp/PgDn scroll  type to return to now    " + CHAT_KEYS
 READ_ONLY_KEYS = "↑↓ PgUp/PgDn Home/End scroll    " + CHAT_KEYS
 #: Has the terminal mark pastes, so a pasted newline is text and not enter. "h" on, "l" off.
 BRACKETED_PASTE = "\x1b[?2004{}"
-#: The screen runs in raw mode, so this is a key like any other and reaches Claude in a chat.
+#: The screen runs in raw mode, so this is a key like any other and reaches the agent in a chat.
 CTRL_C = "\x03"
 ENTER = ("\n", "\r", curses.KEY_ENTER)
 POLL_S = 1.0
@@ -67,13 +67,13 @@ TICK_MS = 250
 #: How often an open chat is redrawn, and how soon after a key, so typing does not feel delayed.
 LIVE_S = 0.1
 ECHO_S = 0.02
-#: Alt marks a key as agent-top's own, in the list and in a chat, where Claude has the plain ones.
+#: Alt marks a key as agent-top's own, in the list and in a chat, where the agent has the plain ones.
 ALT_UP, ALT_DOWN, ALT_RIGHT, ALT_LEFT = (b"\x1b[1;3" + arrow for arrow in (b"A", b"B", b"C", b"D"))
 #: What curses calls them.
 ALT_ARROW_NAMES = {b"kUP3": ALT_UP, b"kDN3": ALT_DOWN, b"kRIT3": ALT_RIGHT, b"kLFT3": ALT_LEFT}
 ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduqazem/")
 ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_SLASH = ALT_LETTERS
-#: The ones a live chat keeps. There is nothing further right, so Claude gets that arrow.
+#: The ones a live chat keeps. There is nothing further right, so the agent gets that arrow.
 OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazem/])")
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
@@ -253,7 +253,7 @@ def fit(text: str, width: int) -> str:
 #: (header, width) per column. Width 0 means "whatever is left", and only the name gets that.
 COLUMNS = (
     ("STATE", 11),
-    ("SRC", 6),
+    ("SRC", 8),
     ("AGE", 7),
     ("NAME", 0),
     ("REPO", 22),
@@ -452,6 +452,8 @@ class Top:
     expanded: frozenset[str] = frozenset()
     sleeping_open = False
     groups: Sequence[dict] = ()
+    #: Those of `NEW_ROWS` whose program is installed.
+    new_rows: Sequence[str] = (NEW,)
     #: Rows the list had when it was last drawn. What is left of them goes to sleeping sessions.
     list_h = 0
     #: Who needed you at the last poll. None before the first one, which is no news.
@@ -493,6 +495,7 @@ class Top:
         self._next_poll = 0.0
         self._next_detail = 0.0
         self._next_usage = 0.0
+        self.new_rows = [row for row, program in NEW_ROWS.items() if shutil.which(program)] or [NEW]
         self._init_colours()
 
     def _init_colours(self) -> None:
@@ -543,7 +546,7 @@ class Top:
                 self.usage = self.daemon.get("/api/usage")
             except RuntimeError:
                 pass  # keep the last series; the header already says the daemon is unreachable
-        if self.selected not in (None, NEW) and not self.terminal and (force or now >= self._next_detail):
+        if self.selected not in (None, *NEW_ROWS) and not self.terminal and (force or now >= self._next_detail):
             self._next_detail = now + POLL_S
             self.preview = None if self.focus_detail else self._terminal_of(self.current() or {})
             try:
@@ -552,13 +555,15 @@ class Top:
                 self.detail = {"sessionId": self.selected, "name": "(unavailable)", "subtitle": str(error)}
 
     def _ids(self) -> list[str]:
-        """What can be selected: every agent, and in the list the row for a new session."""
-        return [r["sessionId"] for r in self.rows() if "sessionId" in r] + ([] if self.focus_detail else [NEW])
+        """What can be selected: every agent, and in the list the rows for a new session."""
+        return [r["sessionId"] for r in self.rows() if "sessionId" in r] + list(
+            () if self.focus_detail else self.new_rows
+        )
 
     def rows(self) -> list[dict]:
         """The list's rows, with as many sleeping sessions as fit under the others."""
         folded = (self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
-        spare = self.list_h - len(visible_rows(*folded)) - 2  # the row for a new session, and the gap above it
+        spare = self.list_h - len(visible_rows(*folded)) - len(self.new_rows) - 1  # and the gap above those
         return visible_rows(*folded, room=spare)
 
     def _alert(self) -> None:
@@ -619,7 +624,7 @@ class Top:
 
     def _terminal_of(self, agent: dict) -> Terminal | None:
         # Cursor's pid is the shared editor and a subagent's is its parent's, so neither is its own.
-        if agent.get("pid") and agent.get("source") == "claude" and not agent.get("isSubagent"):
+        if agent.get("pid") and agent.get("source") in RESUME_FLAG and not agent.get("isSubagent"):
             return Terminal.open(agent["pid"])
         return None
 
@@ -702,7 +707,8 @@ class Top:
             else:
                 self._detail(y + 1, 0, h - 1, w)
                 if detail.get("closed"):
-                    title += "· closed, enter resumes it "
+                    asleep = detail.get("state") not in ("waiting", "thinking", "working", "compacting")
+                    title += "· closed, enter resumes it " if asleep else "· no terminal, enter opens one "
                 elif detail.get("canPrompt") is False:
                     title += f"· read only: {detail.get('promptBlockedReason')} "
             if below := self.detail_bottom - self.detail_scroll:
@@ -794,16 +800,17 @@ class Top:
         s.addstr(y, x, format_row([c for c, _ in COLUMNS], widths), curses.A_BOLD | self.colour.get("dim", 0))
         self.list_h = room = h - 1
         lines = self.rows()
-        total = len(lines) + 1  # and the row for a new session
+        total = len(lines) + len(self.new_rows)
         picked = (i for i, r in enumerate(lines) if r.get("sessionId") == self.selected)
-        at = len(lines) if self.selected == NEW else next(picked, 0)
+        at = len(lines) + self.new_rows.index(self.selected) if self.selected in self.new_rows else next(picked, 0)
         top = max(0, min(at - room // 2, total - room))
         now = datetime.now(UTC)
         dim = self.colour.get("dim", 0)
-        if total <= top + room:
-            attr = curses.A_REVERSE if self.selected == NEW else dim
-            gap = 1 if total < room else 0  # set apart from the agents when there is room
-            s.addstr(y + total - top + gap, x, fit(NEW_ROW, w), attr)
+        gap = 1 if total < room else 0  # set apart from the agents when there is room
+        for i, row in enumerate(self.new_rows, start=len(lines) - top):
+            if i < room:
+                attr = curses.A_REVERSE if self.selected == row else dim
+                s.addstr(y + 1 + i + gap, x, fit(f"+ new {NEW_ROWS[row]} session", w), attr)
         subagents = Counter(a.get("parentSessionId") for a in self.agents if a.get("state") != "gone")
         shown = sum(r.get("group") == "sleeping" for r in lines)
         for i, agent in enumerate(lines[top : top + room], start=y + 1):
@@ -834,7 +841,8 @@ class Top:
                     self.preview, self._next_detail = None, 0  # it closed, so the daemon has to tell what is left
             lines = detail_lines(detail, w)
         else:
-            text = "alt + → asks for a folder and starts Claude there." if self.selected == NEW else "loading…"
+            program = NEW_ROWS.get(self.selected)
+            text = f"alt + → asks for a folder and starts {program} there." if program else "loading…"
             lines = [[{"t": text, **DIM}]]
         self._scroll(lines, y, x, h, w)
 
@@ -1007,8 +1015,11 @@ class Top:
         elif key == ALT_R:
             self._rename(agent)
         elif key == ALT_S:
-            if self.confirm(f"stop {agent['name']}?", "Sends Ctrl-C to its process. The session can be resumed."):
-                self.act("stop", done="signal sent. resume with: claude --resume " + agent["sessionId"])
+            program = agent.get("source") or "claude"
+            what = "Ends its turn and closes its terminal." if program == "opencode" else "Sends Ctrl-C to its process."
+            if self.confirm(f"stop {agent['name']}?", f"{what} The session can be resumed."):
+                resume = f"{program} {RESUME_FLAG.get(program)} {agent['sessionId']}"
+                self.act("stop", done="signal sent. resume with: " + resume)
         elif (
             self.confirm(f"dismiss {agent['name']}?", "Only hides it here. A running agent comes back.")
             and self.act("dismiss", done="dismissed.") is None
@@ -1017,9 +1028,17 @@ class Top:
         return True
 
     def _rename(self, agent: dict) -> None:
-        """Rename an agent here, and in Claude Code when that can be done without getting in the way."""
+        """Rename an agent here, and where it runs when that can be done without getting in the way."""
         name = self.ask("rename", "Leave it empty for the generated name.", agent.get("customTitle") or agent["name"])
         if name is None or self.act("rename", {"title": name}, "renamed.") or not name.strip():
+            return
+        if agent.get("source") == "opencode":
+            try:
+                title = json.dumps({"title": " ".join(name.split())})
+                opencode_api("opencode", "session.update", agent["sessionId"], "--data", title)
+                self.note = "renamed, in opencode too."
+            except Refused as error:
+                self.note = f"renamed only here: {error}"
             return
         agent = self.current() or agent  # as it is now: it may have started working while the dialog was open
         terminal = self.terminal or self._terminal_of(agent)
@@ -1100,43 +1119,46 @@ class Top:
     def _resume(self) -> None:
         """Start the closed session you are reading again, where it was started."""
         session_id, folder = self.detail["sessionId"], self.detail.get("resumeFolder") or ""
-        claude = shutil.which("claude")
-        if not claude:
-            self.note = "resume: there is no claude on the PATH."
+        name = self.detail.get("source") or "claude"
+        program = shutil.which(name)
+        if not program:
+            self.note = f"resume: there is no {name} on the PATH."
         elif session_id in running_sessions():
             self.note = "resume: it is already running somewhere else."  # two would write over each other
         elif not os.path.isdir(folder):
             self.note = f"resume: its folder is gone: {folder}"
-        elif terminal := Terminal.start(folder, claude, resume=session_id):
+        elif terminal := Terminal.start(folder, program, resume=session_id):
             self.terminal, self.follow = terminal, True
         else:
             self.note = "resume: tmux could not open a window."
 
     def _new_session(self) -> None:
-        """Ask for a folder, start Claude there and open it."""
-        claude = shutil.which("claude")
-        if not claude:
-            self.note = "new session: there is no claude on the PATH."
+        """Ask for a folder, start an agent there and open it. On an agent it is another one of its kind."""
+        name = NEW_ROWS.get(self.selected) or (self.current() or {}).get("source")
+        name = name if name in RESUME_FLAG else NEW_ROWS[self.new_rows[0]]
+        program = shutil.which(name)
+        if not program:
+            self.note = f"new session: there is no {name} on the PATH."
             return
         # The selected agent's folder, or on the row for a new session the last active one's.
         nearby = self.current() or (self.agents[0] if self.agents else {})
-        body, folder = "Claude starts in this folder.", nearby.get("cwd") or os.getcwd()
+        body, folder = f"This is where {name} starts.", nearby.get("cwd") or os.getcwd()
         while True:
             recent = list(dict.fromkeys(a["cwd"] for a in self.agents if a.get("cwd")))
-            folder = self.ask("new session", body, folder, "start", complete_folder, recent)
+            folder = self.ask(f"new {name} session", body, folder, "start", complete_folder, recent)
             if folder is None:
                 return
             path = os.path.abspath(os.path.expanduser(folder.strip()))
             if os.path.isdir(path):
                 break
             body = "There is no such folder."
-        terminal = Terminal.start(path, claude)
+        terminal = Terminal.start(path, program)
         if not terminal:
             self.note = "new session: tmux could not open a window."
             return
-        # The daemon hears of it from its first hook, and `poll` picks it up from there.
+        # The daemon hears of it from its first hook, or in opencode its first prompt, and `poll` picks it up from there.
         self._detach()
-        self.selected, self.detail = None, {"name": "new session"}
+        self.selected, self.detail = None, {"name": "new session", "source": name}
         self.focus_detail, self.terminal, self.follow = True, terminal, True
 
     def _go(self, key: bytes) -> None:
@@ -1145,7 +1167,7 @@ class Top:
             self._leave()
             return
         if key == ALT_RIGHT:
-            if self.selected == NEW:
+            if self.selected in NEW_ROWS:
                 self._new_session()
                 return
             if self.focus_detail or not self.current():
@@ -1176,7 +1198,7 @@ class Top:
                 self.follow = True
 
     def type(self, data: bytes) -> bool:
-        """Bytes typed in a live chat. Claude gets them as they are, bar ours. False means quit."""
+        """Bytes typed in a live chat. The agent gets them as they are, bar ours. False means quit."""
         self.note = ""
         self._read()
         ours = OURS.search(data)
@@ -1189,7 +1211,7 @@ class Top:
             self.note = "alt+← goes back to the list. ← alone would move this session to the background."
         elif data:
             self.follow = True
-            # curses has the arrows send their "application" form; Claude's pane expects the plain one.
+            # curses has the arrows send their "application" form; the agent's pane expects the plain one.
             if not self.terminal.send(re.sub(rb"\x1bO([A-DFH])", b"\x1b[\\1", data)):
                 self._ended()
         if ours:
@@ -1214,7 +1236,8 @@ class Top:
     def _ended(self) -> None:
         self._detach()
         self.follow, self._next_detail = True, 0
-        self.note = "claude has ended here. this is what the session left behind."
+        program = (self.current() or self.detail or {}).get("source") or "claude"
+        self.note = f"{program} has ended here. this is what the session left behind."
 
     def _leave(self) -> None:
         self._detach()
@@ -1235,7 +1258,7 @@ class Top:
     def run(self) -> None:
         self.screen.keypad(True)
         self.screen.timeout(TICK_MS)
-        # Raw and untranslated, so ctrl-c and enter reach Claude as the bytes they are.
+        # Raw and untranslated, so ctrl-c and enter reach the agent as the bytes they are.
         curses.raw()
         curses.nonl()
         restore_sizes()

@@ -224,6 +224,16 @@ class TestStartingASession:
         Terminal.start("/work", "/bin/claude", resume="abc", run=run)
         assert calls[0][-3:] == ["/bin/claude", "--resume", "abc"]
 
+    def test_an_opencode_session_is_opened_its_own_way(self):
+        calls = []
+
+        def run(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "%9 555\n", "")
+
+        Terminal.start("/work", "/opt/bin/opencode", resume="ses_1", run=run)
+        assert calls[0][-3:] == ["/opt/bin/opencode", "--session", "ses_1"]
+
     def test_without_a_tmux_running_it_gets_a_session(self):
         started, calls = self.start((1, ""), (0, "%0 555\n"))
         assert started.pane == "%0"
