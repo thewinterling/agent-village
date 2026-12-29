@@ -6,6 +6,7 @@ driven from a test without an event loop or a socket.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -44,6 +45,8 @@ from .transcript import (
 
 log = logging.getLogger(__name__)
 
+DEFAULT_ACCOUNTS = DEFAULT_DB.with_name("accounts.json")
+
 #: Typing `1` at a permission prompt approves it, so nothing gets typed while one is open.
 ANSWER_IT_THERE = "It is waiting for an answer in its own terminal, and a prompt sent now could answer it by accident."
 
@@ -67,6 +70,22 @@ class VillageConfig:
     control: ControlConfig = field(default_factory=ControlConfig)
     titler: TitlerConfig = field(default_factory=TitlerConfig)
     enable_history: bool = True
+    #: What to call each Claude account: `{"<organization uuid>": "work"}`.
+    accounts_path: Path = DEFAULT_ACCOUNTS
+
+
+def _read_account_names(path: Path) -> dict[str, str]:
+    try:
+        names = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        log.warning("ignoring %s: %s", path, error)
+        return {}
+    if not isinstance(names, dict):
+        log.warning("ignoring %s: expected an object of account names", path)
+        return {}
+    return {str(owner): str(name) for owner, name in names.items()}
 
 
 class Village:
@@ -87,6 +106,9 @@ class Village:
         self._claude_names: dict[str, str] = {}
         #: Every session's custom title, kept after the agent itself is retired. See `_keep_custom_titles`.
         self._custom_titles: dict[str, str] = {}
+        #: The account each session last ran under, and what you call your accounts.
+        self._owners: dict[str, str] = {}
+        self._account_names = _read_account_names(self.config.accounts_path)
         #: What the store has as unread, so only changes are written. See `_sync_unread`.
         self._unread: dict[str, tuple[AgentState, str | None]] = self.store.unread() if self.store else {}
 
@@ -106,7 +128,7 @@ class Village:
             if summary and summary.session_id:
                 events.extend(summary_to_events(summary))
                 enriched, offset = read_claude_enrichment(path, 0)
-                events.extend(self._changed_names(enriched))
+                events.extend(self._changed_names(self._take_owners(enriched)))
                 self._enrich_offsets[path] = offset
 
         for path in recent_cursor_transcripts(within):
@@ -261,8 +283,18 @@ class Village:
             offset = self._enrich_offsets.get(path, 0)
             events, new_offset = read_claude_enrichment(path, offset, fallback_ts=now)
             self._enrich_offsets[path] = new_offset
-            out.extend(self._changed_names(events))
+            out.extend(self._changed_names(self._take_owners(events)))
         return out
+
+    def _take_owners(self, events: list[VillageEvent]) -> list[VillageEvent]:
+        """Note who owns each session and drop those events: transcripts repeat them constantly."""
+        self._owners.update({e.session_id: e.text or "" for e in events if e.kind is EventKind.OWNER})
+        return [e for e in events if e.kind is not EventKind.OWNER]
+
+    def _account(self, agent: Agent) -> str | None:
+        """The account it runs under, by your name for it. An unnamed one shows the start of its id."""
+        owner = self._owners.get(agent.parent_session_id or agent.session_id)
+        return self._account_names.get(owner, owner[:6]) if owner else None
 
     def _changed_names(self, events: list[VillageEvent]) -> list[VillageEvent]:
         """Drop renames that only repeat the name Claude Code already gave.
@@ -307,6 +339,7 @@ class Village:
         payload = self.world.to_dict(now)
         for entry in payload["agents"]:
             entry["appearance"] = appearance(entry["sessionId"], entry["model"])
+            entry["account"] = self._account(self.world.agents[entry["sessionId"]])
         payload["groups"] = self.groups()
         payload["counts"] = self.counts()
         if self.store:
@@ -355,6 +388,7 @@ class Village:
             return None
         data = agent.to_dict()
         data["appearance"] = appearance(agent.session_id, agent.model)
+        data["account"] = self._account(agent)
         data["resumeCommand"] = f"claude --resume {agent.session_id}" if agent.source is Source.CLAUDE else None
         # Shipped with the detail so the drawer can grey the Stop button out and say why,
         # instead of offering an action that is going to be refused.

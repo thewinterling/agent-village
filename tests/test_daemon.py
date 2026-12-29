@@ -16,6 +16,7 @@ from agent_village.models import AgentState, Source
 from agent_village.reaper import ReaperConfig, dead_sessions
 from agent_village.reducer import ReducerConfig
 from agent_village.spool import SpoolReader
+from agent_village.transcript import read_claude_enrichment
 from conftest import at, claude_line, cursor_line
 
 EMIT = Path(__file__).resolve().parents[1] / "hooks" / "village-emit.sh"
@@ -269,6 +270,41 @@ class TestUnread:
         self.finished(village, claude_line("Stop", at(0)))
         village.mark_read("sess-claude")
         assert self.restarted(village).world.agents["sess-claude"].unread is False
+
+
+class TestAccounts:
+    """Which Claude login a session runs under, by the name you gave that login."""
+
+    def owned(self, village: Village, tmp_path: Path, *owners: str) -> Village:
+        transcript = tmp_path / "sess-claude.jsonl"
+        lines = [
+            json.dumps({"type": "session-owner", "organizationUuid": o, "sessionId": "sess-claude"}) for o in owners
+        ]
+        transcript.write_text("\n".join(lines) + "\n")
+        events, _ = read_claude_enrichment(transcript, 0, fallback_ts=at(0))
+        assert village._take_owners(events) == [], "ownership is not something that happened to the agent"
+        drop(village.config.spool_dir, claude_line("UserPromptSubmit", at(0), prompt="go"))
+        village.poll_once(at(1))
+        return village
+
+    def named(self, village: Village, tmp_path: Path, text: str) -> Village:
+        path = tmp_path / "accounts.json"
+        path.write_text(text)
+        return Village(replace(village.config, accounts_path=path))
+
+    def test_a_session_carries_the_name_of_the_account_it_last_ran_under(self, village, tmp_path):
+        village = self.named(village, tmp_path, '{"org-1": "work", "org-2": "private"}')
+        self.owned(village, tmp_path, "org-1", "org-2")
+        assert village.snapshot()["agents"][0]["account"] == "private"
+        assert village.detail("sess-claude")["account"] == "private"
+
+    def test_an_account_without_a_name_is_still_told_apart(self, village, tmp_path):
+        village = self.named(village, tmp_path, "{}")
+        assert self.owned(village, tmp_path, "abcdef-123").snapshot()["agents"][0]["account"] == "abcdef"
+
+    @pytest.mark.parametrize("text", ["not json", "[]"])
+    def test_a_broken_names_file_does_not_stop_the_daemon(self, village, tmp_path, text):
+        assert self.named(village, tmp_path, text)._account_names == {}
 
 
 class TestPromptSafety:

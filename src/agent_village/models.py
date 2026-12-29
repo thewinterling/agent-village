@@ -100,6 +100,8 @@ class EventKind(StrEnum):
     #: A title regenerated from the latest prompts. Kept apart from `TITLE`, which is the one
     #: Claude Code wrote at the start of the session and stays the fallback.
     LIVE_TITLE = "live_title"
+    #: Which Claude account a session runs under. The daemon keeps these; the reducer never sees one.
+    OWNER = "owner"
     #: A name the user gave the session, from the UI or Claude Code's `/rename`. Logged so a
     #: rename from the UI survives a restart.
     RENAME = "rename"

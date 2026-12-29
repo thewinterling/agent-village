@@ -62,7 +62,7 @@ export function renderList(
             <td style="color:${colour}"><i style="background:${colour}"></i>${esc(a.state)}${a.waitingInferred ? "?" : ""}
               <span class="dim">${dur(a.stateAgeS)}</span></td>
             <td>${esc(a.source)}</td>
-            <td>${a.isSubagent ? '<span class="dim">&#8627; </span>' : ""}${a.unread ? '<b class="unread" title="unread">&#9679;</b> ' : ""}${esc(a.name)}
+            <td>${a.isSubagent ? '<span class="dim">&#8627; </span>' : ""}${a.unread ? '<b class="unread" title="unread">&#9679;</b> ' : ""}${a.account && !a.isSubagent ? `<span class="dim">${esc(a.account)} &middot; </span>` : ""}${esc(a.name)}
               ${subagents ? `<button class="fold" data-fold title="subagents">+${subagents}</button>` : ""}
               <button class="rename" data-rename title="rename">&#9998;</button>
               ${a.why ? `<div style="color:${colour}">${esc(a.why)}</div>` : a.subtitle ? `<div class="dim">${esc(a.subtitle)}</div>` : ""}</td>

@@ -144,7 +144,7 @@ def _said_or_done(rec: dict) -> Iterator[str]:
 
 
 def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime) -> Iterator[VillageEvent]:
-    """The record types hooks cannot supply: `ai-title`, `custom-title`, `pr-link`, usage, plans."""
+    """The record types hooks cannot supply: `ai-title`, `custom-title`, `session-owner`, `pr-link`, usage, plans."""
     cwd: str | None = None
     branch: str | None = None
     model: str | None = None
@@ -186,6 +186,10 @@ def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime
                 # Set by `/rename` in Claude Code. The same thing as a rename from the UI.
                 name = " ".join(str(rec.get("customTitle") or "").split())
                 yield VillageEvent(kind=EventKind.RENAME, text=clip(name, MAX_CUSTOM_TITLE), **base)
+            case "session-owner":
+                # Written again after a `/login`, so the last one is who pays for the session now.
+                if owner := rec.get("organizationUuid"):
+                    yield VillageEvent(kind=EventKind.OWNER, text=str(owner), **base)
             case "pr-link":
                 url = rec.get("prUrl")
                 if url:

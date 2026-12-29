@@ -97,6 +97,9 @@ class TestRows:
             "10s ago",
         ]
 
+    def test_the_account_goes_in_front_of_the_name(self):
+        assert row_cells(agent("a", "done", account="work", name="Fix CI", unread=True))[3] == "● work · Fix CI"
+
 
 class TestUsage:
     def test_the_chart_keeps_the_newest_buckets_on_the_right(self):

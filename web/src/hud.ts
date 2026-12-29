@@ -131,7 +131,7 @@ export class Hud {
     const detail = agent.openTools[0]?.detail ?? agent.recentTools.at(-1)?.detail;
 
     this.hover.innerHTML = `
-      <div class="hv-name">${esc(agent.name)}</div>
+      <div class="hv-name">${agent.account ? `<span class="dim">${esc(agent.account)} &middot; </span>` : ""}${esc(agent.name)}</div>
       ${agent.subtitle ? `<div class="hv-sub">${esc(agent.subtitle)}</div>` : ""}
       <div class="hv-state" style="color:${colour}">
         ${esc(agent.state)}${guess} &middot; ${dur(agent.stateAgeS)}${agent.unread ? " &middot; unread" : ""}
@@ -207,6 +207,7 @@ export class Hud {
         <span class="chip" style="border-color:${stateColourCss(a.state)};color:${stateColourCss(a.state)}">
           ${esc(a.state)}${a.waitingInferred ? " (inferred)" : ""} &middot; ${dur(a.stateAgeS)}
         </span>
+        ${a.account ? `<span class="chip">${esc(a.account)}</span>` : ""}
         <span class="chip">${esc(a.source)}</span>
         ${a.model ? `<span class="chip">${esc(a.model)}</span>` : ""}
         ${a.isSubagent ? `<span class="chip">subagent${a.agentType ? `: ${esc(a.agentType)}` : ""}</span>` : ""}

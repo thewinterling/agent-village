@@ -20,6 +20,7 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 - **`blocked` becomes `failed`** and means a failed turn only. It has no 2 minute decay. A failed tool call only shows in the tool history. Old history rows must still read correctly.
 - **`waiting` for Claude** comes only from what Claude reports. The 90s open-tool guess goes. Cursor keeps its silence guess.
 - **Subagents** fold into the parent row as `+N` and can be expanded.
+- **Account:** every session overview shows the session's account in front of its name, such as `work` or `private`. Claude records the owner in the transcript, so this covers old sessions too. The names are kept in `~/.agent-village/accounts.json`.
 - **Wording:** "dismiss", not "dismiss avatar".
 - **Reason:** views show why an agent waits or failed.
 - **Prompt safety:** the daemon refuses a prompt while the agent is `waiting`, so a prompt such as `1` cannot answer a permission prompt.

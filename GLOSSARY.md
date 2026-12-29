@@ -18,6 +18,10 @@ _Avoid_: Child session, worker
 The resumable conversation behind an agent. It outlives the agent's process and exists until Claude Code deletes it.
 _Avoid_: Agent, chat
 
+**Account**:
+The Claude login a session runs under, shown by your own name for it, such as work or private.
+_Avoid_: Subscription, organization, user
+
 **Avatar**:
 The figure that stands for an agent in the 3D view, and only there.
 _Avoid_: Agent

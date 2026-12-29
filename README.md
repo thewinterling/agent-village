@@ -146,6 +146,16 @@ The daemon's core is a pure reducer, `(World, VillageEvent) -> World`, plus a `t
 for time-based transitions. Both are side-effect free, which is why the state machine can be
 tested without a running agent, a socket, or a clock.
 
+### Accounts
+
+If you use more than one Claude login, each session shows which one it runs under. Name them in
+`~/.agent-village/accounts.json` and restart the daemon. Without a name you see the first six
+characters of the id, which is also what to look for in `organizationUuid` in the transcripts.
+
+```json
+{ "<organization uuid>": "work", "<organization uuid>": "private" }
+```
+
 ### Live titles
 
 Claude Code titles a session once, from how it opened, so a long session's title goes stale
@@ -182,7 +192,7 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 328 tests
+.venv/bin/pytest          # 333 tests
 cd web && npx vitest run  # 110 tests
 ```
 

@@ -210,6 +210,8 @@ def column_widths(total: int) -> list[int]:
 def row_cells(agent: dict, now: datetime | None = None, subagents: int = 0) -> list[str]:
     state = agent.get("state", "") + ("?" if agent.get("waitingInferred") else "")
     mark = "● " if agent.get("unread") else "↳ " if agent.get("isSubagent") else ""
+    if agent.get("account") and not agent.get("isSubagent"):
+        mark += f"{agent['account']} · "
     name = mark + (f"+{subagents} " if subagents else "") + (agent.get("name") or agent.get("sessionId", ""))
     repo = agent.get("repo") or ""
     if agent.get("gitBranch"):
@@ -243,7 +245,7 @@ def detail_lines(d: dict, width: int) -> list[tuple[str, str]]:
     if d.get("subtitle"):
         para(d["subtitle"], "dim")
     chips = [f"{d.get('state')}{' (inferred)' if d.get('waitingInferred') else ''} · {dur(d.get('stateAgeS') or 0)}"]
-    chips += [c for c in (d.get("source"), d.get("model")) if c]
+    chips += [c for c in (d.get("account"), d.get("source"), d.get("model")) if c]
     if d.get("isSubagent"):
         chips.append(f"subagent: {d['agentType']}" if d.get("agentType") else "subagent")
     out.append(("state", "  ".join(chips)))

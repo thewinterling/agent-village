@@ -30,6 +30,7 @@ import {
 function agent(overrides: Partial<Agent> & { sessionId: string }): Agent {
   return {
     source: "claude",
+    account: null,
     state: "working",
     stateSince: "2026-10-13T08:00:00Z",
     stateAgeS: 1,
