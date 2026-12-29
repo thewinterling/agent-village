@@ -303,6 +303,11 @@ DIM = {"fg": 244}
 HEAD = {"b": 1, "fg": 244}
 
 
+def faded(span: dict) -> dict:
+    """A span for a pane you are not in: plain text in grey, and what has a colour keeps it, but dimmer."""
+    return {**DIM, **span, "b": 0, "d": 1 if "fg" in span else 0}
+
+
 def wrap(line: Line, width: int) -> list[Line]:
     """Cut a styled line into rows of at most `width` columns, keeping each span's style."""
     rows: list[Line] = [[]]
@@ -824,7 +829,7 @@ class Top:
             for span in line:
                 text = span["t"][: x + w - col]
                 with contextlib.suppress(curses.error):  # wide characters can run off the end of the window
-                    self.screen.addstr(y + i, col, text, self._attr(span))
+                    self.screen.addstr(y + i, col, text, self._attr(span if self.focus_detail else faded(span)))
                 col += len(text)
 
     def _attr(self, span: dict) -> int:

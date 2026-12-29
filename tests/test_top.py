@@ -19,6 +19,7 @@ from agent_village.top import (
     column_widths,
     detail_lines,
     dur,
+    faded,
     fit,
     format_row,
     matching,
@@ -843,6 +844,23 @@ class TestNewSession:
         press(app, b"\x1bn")
         assert "claude" in app.note
         assert not app.focus_detail
+
+
+def test_a_faded_text_is_grey_and_a_coloured_one_is_dimmer():
+    assert faded({"t": "plain", "b": 1}) == {"t": "plain", "fg": 244, "b": 0, "d": 0}
+    assert faded({"t": "+ added", "fg": 114}) == {"t": "+ added", "fg": 114, "b": 0, "d": 1}
+
+
+def test_the_preview_is_faded_until_you_open_the_chat(app, monkeypatch):
+    drawn = []
+    monkeypatch.setattr(app, "_attr", lambda span: drawn.append(span.get("fg")) or 0)
+    app.draw()
+    assert drawn, "the details are on screen"
+    assert None not in drawn
+    press(app, RIGHT)
+    drawn.clear()
+    app.draw()
+    assert set(drawn) == {None}
 
 
 class TestAWideWindow:
