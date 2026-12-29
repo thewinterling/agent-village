@@ -77,6 +77,8 @@ ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_SLASH 
 OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazem/])")
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
+#: Without a key for this long you may have walked away, so an open chat rings the bell like any other.
+AWAY_S = 60.0
 #: Same pace as the web strip; the series moves a minute at a time.
 USAGE_POLL_S = 15.0
 #: From this width on, the details are next to the list instead of under it.
@@ -454,6 +456,9 @@ class Top:
     list_h = 0
     #: Who needed you at the last poll. None before the first one, which is no news.
     needing: frozenset[str] | None = None
+    #: Those of them that have had their bell, or were seen in an open chat.
+    heard: frozenset[str] = frozenset()
+    last_key = 0.0
     muted = False
     #: The tmux window it runs in, when it does.
     window: WindowName | None = None
@@ -557,23 +562,31 @@ class Top:
         return visible_rows(*folded, room=spare)
 
     def _alert(self) -> None:
-        """One bell when agents start needing you, and their number in the tmux window's name.
+        """One bell per agent that starts needing you, and their number in the tmux window's name.
 
-        A parent speaks for its subagents, a guess is not worth a sound, and the open chat is in front of you.
+        A parent speaks for its subagents, and a guess is not worth a sound. The open chat is in front of
+        you, so it only rings once you have pressed no key for a while and may not be there.
         """
         needing = frozenset(
             a["sessionId"] for a in self.agents if a.get("group") == "needs_you" and not a.get("isSubagent")
         )
+        if self.needing is None:
+            self.heard = needing
         guesses = {a["sessionId"] for a in self.agents if a.get("waitingInferred")}
-        reading = {self.selected} if self.focus_detail else set()
-        if self.needing is not None and needing - self.needing - guesses - reading and not self.muted:
+        here = self.focus_detail and time.monotonic() - self.last_key < AWAY_S
+        news = needing - self.heard - guesses - ({self.selected} if here else set())
+        if news and not self.muted:
             curses.beep()
+        self.heard = (self.heard & needing) | news
         self.needing = needing
         if self.window:
             self.window.show(len(needing))
 
     def _read(self) -> None:
-        """You are looking at the open chat, so its result is no longer news. Being on screen is not enough."""
+        """A key in an open chat: you are looking at it, so it is no longer news. Being on screen is not enough."""
+        self.last_key = time.monotonic()
+        if self.focus_detail and self.selected in (self.needing or ()):
+            self.heard |= {self.selected}
         if self.focus_detail and (self.current() or {}).get("unread"):
             with contextlib.suppress(RuntimeError):  # the next key tries again
                 self.daemon.act(self.selected, "read")

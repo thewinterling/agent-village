@@ -289,7 +289,7 @@ class Village:
             if known := self._departed.pop(event.session_id, None):
                 self.world = self.world.with_agent(known)
             self.world = apply(self.world, event, self.config.reducer)
-            if event.kind is EventKind.SESSION_END and self._was_automated(event):
+            if event.kind is EventKind.SESSION_END and self._was_automated(event.session_id, event.source):
                 self.world = self.world.without_agent(event.session_id)
         if events and self.store:
             self.store.record_events(events)
@@ -299,7 +299,11 @@ class Village:
         self.world = tick(self.world, now, self.config.reducer)
 
         for session_id in dead_sessions(self.world, self.config.reaper):
-            self.world = self.world.with_agent(close(self.world.agents[session_id], now, "process_exited"))
+            agent = self.world.agents[session_id]
+            if self._was_automated(session_id, agent.source):
+                self.world = self.world.without_agent(session_id)
+            else:
+                self.world = self.world.with_agent(close(agent, now, "process_exited"))
         for agent in list(self.world.agents.values()):
             asleep = agent.state is AgentState.SLEEPING and agent.source is Source.CLAUDE and not agent.is_subagent
             if asleep and process_gone(agent, self.config.reaper):
@@ -311,8 +315,8 @@ class Village:
         self.titler.start_due(self.world.agents.values(), now)
         return self.world is not before or bool(events)
 
-    def _was_automated(self, event: VillageEvent) -> bool:
-        path = transcript_for(event.session_id, event.source)
+    def _was_automated(self, session_id: str, source: Source) -> bool:
+        path = transcript_for(session_id, source)
         return path is not None and is_automated(path)
 
     def _heed_reported_status(self, now: datetime) -> None:

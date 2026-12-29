@@ -947,6 +947,22 @@ class TestWhatNeedsYou:
         self.needs(app, 1)
         assert bells == []
 
+    def test_the_open_chat_rings_once_when_you_have_walked_away(self, app, bells, monkeypatch):
+        press(app, RIGHT)
+        self.needs(app, 0)
+        assert bells == [], "you were just typing"
+        monkeypatch.setattr(app, "last_key", app.last_key - top.AWAY_S - 1)
+        app.poll(force=True)
+        app.poll(force=True)
+        assert len(bells) == 1
+
+    def test_leaving_a_chat_whose_question_you_have_seen_does_not_ring(self, app, bells):
+        press(app, RIGHT)
+        self.needs(app, 0)
+        app.type(LEFT)
+        app.poll(force=True)
+        assert bells == []
+
     def test_alt_a_opens_the_next_one_and_reads_it(self, app, bells):
         self.needs(app, 1)
         press(app, ASK)

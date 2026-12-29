@@ -16,7 +16,7 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 
 - **Groups, in order:** Needs you, Working, Idle, Sleeping (collapsed). Within a group the last active one is on top, and those that are working keep their place.
 - **Needs you:** `waiting`, or finished or failed and unread.
-- **Unread:** set when a turn finishes or fails. Cleared when the agent is opened in any view, when it gets a new prompt, or if it finishes while open and focused. Selecting a row does not clear it. Survives a daemon restart.
+- **Unread:** set when a turn finishes or fails. Cleared when the agent is opened in any view, when it gets a new prompt, or with the next key you press in its open chat, since being on screen does not mean you saw it. In the browser an open drawer in a focused window is enough. Selecting a row does not clear it. Survives a daemon restart.
 - **`blocked` becomes `failed`** and means a failed turn only. It has no 2 minute decay. A failed tool call only shows in the tool history. Old history rows must still read correctly.
 - **`waiting` for Claude** comes only from what Claude reports. The 90s open-tool guess goes. Cursor keeps its silence guess.
 - **Subagents** fold into the parent row as `+N` and can be expanded.
@@ -39,11 +39,11 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 ## agent-top
 
 - From 140 columns on: list on the left (about 60 columns), details on the right. An open chat hides both and gets the whole window.
-- A row shows name, state age and repo. Model and tokens move to the details.
+- A row shows state, age and name. Repo, model and tokens are in the details, and come back as columns when the list is wide enough.
 - **An open chat is the session's own terminal**, drawn live and typed into directly. See `docs/adr/0001-draw-the-session-in-agent-top.md`.
 - Agents without a pane (subagents, closed sessions, sessions outside tmux, Cursor) show the details view, with the reason they cannot be typed into. It gains cwd, permission mode, recent tools and files touched.
 - **Keys:** `alt` marks a key as agent-top's own. `alt+a` goes to the next agent in Needs you. The README has the full table. `p` goes.
-- **Alerts:** one terminal bell when an agent enters Needs you, unless it is open and focused. The count shows in the tmux window name. A key mutes the bell.
+- **Alerts:** one terminal bell when an agent enters Needs you. For the open chat it only rings after a minute without a key. The count shows in the tmux window name. A key mutes the bell.
 - The usage chart is hidden until `alt+u`.
 
 ## Browser

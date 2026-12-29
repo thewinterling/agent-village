@@ -88,8 +88,8 @@ the list instead of under it, and faded while you are in the list. While a sessi
 are not looking at its own window, that window is resized to fit, so Claude draws for the size you
 see. It gets its size back when you leave.
 
-The terminal bell rings once when an agent starts needing you, unless its chat is open, and the name of
-`agent-top`'s tmux window says how many do.
+The terminal bell rings once when an agent starts needing you. If its chat is open, it only rings
+once you have pressed no key for a minute. The name of `agent-top`'s tmux window says how many do.
 
 Opening a closed session shows its chat, and `enter` resumes it in the folder it was started in, in a
 tmux window of its own. The list shows as many of them as fit, newest first.
@@ -252,7 +252,7 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 506 tests
+.venv/bin/pytest          # 509 tests
 cd web && npx vitest run  # 116 tests
 ```
 

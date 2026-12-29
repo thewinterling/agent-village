@@ -337,6 +337,13 @@ class TestKeptSessions:
         village.poll_once(at(10))
         assert village.sessions() == []
 
+    def test_nor_when_it_is_killed(self, projects, config):
+        village = self.started(config)
+        conversation(projects, "script", entrypoint="sdk-cli")
+        drop(config.spool_dir, claude_line("UserPromptSubmit", at(0), session_id="script", prompt="go", pid=999999))
+        village.poll_once(at(1))
+        assert "script" not in village.world.agents
+
     def test_an_automated_run_does_not_go_to_sleep_when_it_ends(self, projects, config):
         village = self.started(config)
         conversation(projects, "script", entrypoint="sdk-cli")
