@@ -11,11 +11,21 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .control import ControlConfig, Refused, send_prompt, stop, why_not_promptable, why_not_stoppable
+from .control import (
+    ControlConfig,
+    Refused,
+    capture_pane,
+    running_sessions,
+    send_prompt,
+    stop,
+    why_not_promptable,
+    why_not_stoppable,
+)
 from .identity import appearance
 from .models import MAX_CUSTOM_TITLE, Agent, AgentState, EventKind, Source, VillageEvent, World, utcnow
 from .reaper import ReaperConfig, dead_sessions
 from .reducer import ReducerConfig, apply, tick
+from .screen import Line, parse_ansi
 from .spool import DEFAULT_SPOOL, SpoolReader
 from .store import DEFAULT_DB, HistoryStore
 from .titling import Titler, TitlerConfig
@@ -23,7 +33,7 @@ from .transcript import (
     read_claude_enrichment,
     recent_claude_transcripts,
     recent_cursor_transcripts,
-    session_narrative,
+    session_screen,
     summarise_claude,
     summarise_cursor,
     summary_to_events,
@@ -31,6 +41,24 @@ from .transcript import (
 )
 
 log = logging.getLogger(__name__)
+
+
+#: What Claude Code does with nobody there: remind you of a finished turn, compact an idle session,
+#: and write to its transcript about it.
+_BY_ITSELF = frozenset(
+    {
+        EventKind.COMPLETED,
+        EventKind.COMPACT_START,
+        EventKind.COMPACT_END,
+        EventKind.SESSION_END,
+        EventKind.TITLE,
+        EventKind.LIVE_TITLE,
+        EventKind.RENAME,
+        EventKind.PR_LINK,
+        EventKind.PLAN,
+        EventKind.USAGE,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +90,13 @@ class Village:
         self.spool = SpoolReader(self.config.spool_dir)
         self.store = HistoryStore(self.config.db_path) if self.config.enable_history else None
         self._known_states: dict[str, AgentState] = {}
+        #: Sessions that were dismissed or ended. Only something new brings them back.
+        self._departed: set[str] = set()
         #: Byte offset already consumed from each Claude transcript. Only ever moves forward.
         self._enrich_offsets: dict[Path, int] = {}
-        #: Parsed session narratives, keyed by session and stamped with the transcript's
+        #: Transcripts drawn as chat, keyed by session and stamped with the transcript's
         #: size and mtime so a growing file is re-read and a finished one is not.
-        self._narratives: dict[str, tuple[tuple[int, float], list[dict]]] = {}
+        self._screens: dict[str, tuple[tuple[int, float], list[Line]]] = {}
         self._last_enrich: datetime | None = None
         #: The last name each session was given by `/rename` in Claude Code. See `_changed_names`.
         self._claude_names: dict[str, str] = {}
@@ -87,8 +117,9 @@ class Village:
         for path in recent_claude_transcripts(within):
             summary = summarise_claude(path)
             if summary and summary.session_id:
-                events.extend(summary_to_events(summary))
                 enriched, offset = read_claude_enrichment(path, 0)
+                if not any(event.kind is EventKind.SESSION_END for event in enriched):
+                    events.extend(summary_to_events(summary))  # these say it is still around
                 events.extend(self._changed_names(enriched))
                 self._enrich_offsets[path] = offset
 
@@ -100,8 +131,16 @@ class Village:
         events.sort(key=lambda e: e.ts)
         for event in events:
             self.world = apply(self.world, event, self.config.reducer)
+        # Hooks report the pid, but only with a session's next event. Until then it could not be typed at.
+        for session_id, pid in running_sessions(self.config.control).items():
+            if (agent := self.world.agents.get(session_id)) and not agent.pid:
+                self.world = self.world.with_agent(replace(agent, pid=pid))
         self._restore_custom_titles()
         self._record_backfilled_usage(events)
+        # Every recent transcript became an agent above, those of dismissed sessions included.
+        self._departed = self.store.departed() if self.store else set()
+        for session_id in self._departed:
+            self.world = self.world.without_agent(session_id)
         self._sync_states(record=False)
         log.info("backfilled %d agents from %d events", len(self.world.agents), len(events))
         return len(self.world.agents)
@@ -163,6 +202,9 @@ class Village:
         events.extend(self._fresh_enrichment(now))
         events.extend(self._live_titles(now))
         for event in events:
+            if self._still_away(event):
+                continue
+            self._departed.discard(event.session_id)
             self.world = apply(self.world, event, self.config.reducer)
         if events and self.store:
             self.store.record_events(events)
@@ -236,6 +278,13 @@ class Village:
             out.append(event)
         return out
 
+    def _still_away(self, event: VillageEvent) -> bool:
+        """Whether a session that was dismissed, or ended, stays away despite this event."""
+        agent = self.world.agents.get(event.session_id)
+        away = agent.state is AgentState.GONE if agent else event.session_id in self._departed
+        by_itself = event.kind in _BY_ITSELF or (event.kind is EventKind.SESSION_RESUME and event.reason == "compact")
+        return away and by_itself
+
     def _retire_departed(self, now: datetime) -> None:
         """Drop GONE agents, but only after a grace period.
 
@@ -245,8 +294,9 @@ class Village:
         for session_id, agent in list(self.world.agents.items()):
             if agent.state is AgentState.GONE and (now - agent.state_since) > self.config.departure_grace:
                 self.world = self.world.without_agent(session_id)
+                self._departed.add(session_id)
                 self._known_states.pop(session_id, None)
-                self._narratives.pop(session_id, None)
+                self._screens.pop(session_id, None)
                 self.titler.forget(session_id)
 
     def _sync_states(self, record: bool = True) -> None:
@@ -312,18 +362,24 @@ class Village:
         no_prompt = why_not_promptable(agent, self.config.control)
         data["canPrompt"] = no_prompt is None
         data["promptBlockedReason"] = no_prompt
-        data["narrative"] = self._narrative(agent)
+        data["screen"] = self._screen(agent)
         if self.store:
             data["timeline"] = self.store.session_timeline(session_id)
         return data
 
-    def _narrative(self, agent: Agent) -> list[dict]:
-        """What the session got through, parsed from its transcript and cached.
+    def _screen(self, agent: Agent) -> dict:
+        """What the agent's terminal shows: its tmux pane when it has one, else its transcript.
 
-        Transcripts run to megabytes and the whole file has to be walked to pair prompts with
-        outcomes, which is too much to redo every time a drawer is reopened. Keyed on the
-        file's size and mtime, so a live session still re-reads the moment it grows.
+        The pane is exactly what Claude Code printed. The transcript is drawn in the same
+        layout, and cached: it runs to megabytes, too much to redo every time a drawer is
+        reopened. Keyed on the file's size and mtime, so a live session re-reads as it grows.
         """
+        pane = capture_pane(agent, self.config.control)
+        if pane is not None:
+            return {"source": "tmux", "lines": parse_ansi(pane)}
+        return {"source": "transcript", "lines": self._transcript_screen(agent)}
+
+    def _transcript_screen(self, agent: Agent) -> list[Line]:
         path = transcript_for(agent.session_id, agent.source)
         if path is None:
             return []
@@ -333,13 +389,13 @@ class Village:
             return []
 
         stamp = (stat.st_size, stat.st_mtime)
-        cached = self._narratives.get(agent.session_id)
+        cached = self._screens.get(agent.session_id)
         if cached and cached[0] == stamp:
             return cached[1]
 
-        turns = [turn.to_dict() for turn in session_narrative(agent.session_id, agent.source)]
-        self._narratives[agent.session_id] = (stamp, turns)
-        return turns
+        lines = session_screen(agent.session_id, agent.source)
+        self._screens[agent.session_id] = (stamp, lines)
+        return lines
 
     # -- control -----------------------------------------------------------------------
 

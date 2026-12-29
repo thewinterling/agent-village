@@ -10,27 +10,22 @@ place an avatar. They must never fight the hook stream for control of the state 
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from .control import CAPTURE_LINES
 from .models import MAX_CUSTOM_TITLE, EventKind, Source, VillageEvent, clip
+from .screen import Line
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 CURSOR_PROJECTS = Path.home() / ".cursor" / "projects"
-
-
-def _opt_ts(value: Any) -> datetime | None:
-    """A record's own timestamp, where it has one. Narrative entries may go undated."""
-    try:
-        return datetime.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
-        return None
 
 
 def _ts(value: Any, fallback: datetime) -> datetime:
@@ -144,10 +139,11 @@ def _said_or_done(rec: dict) -> Iterator[str]:
 
 
 def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime) -> Iterator[VillageEvent]:
-    """The record types hooks cannot supply: `ai-title`, `custom-title`, `pr-link`, usage, plans."""
+    """The record types hooks cannot supply: `ai-title`, `custom-title`, `pr-link`, `continued-in`, usage, plans."""
     cwd: str | None = None
     branch: str | None = None
     model: str | None = None
+    moved: VillageEvent | None = None
 
     for raw in lines:
         line = raw.strip()
@@ -177,7 +173,13 @@ def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime
             for plan in _PLAN_REFERENCE.findall(text):
                 yield VillageEvent(kind=EventKind.PLAN, file_path=plan, **base)
 
+        if rec.get("type") in ("user", "assistant"):
+            moved = None  # resumed here after all
+
         match rec.get("type"):
+            case "continued-in":
+                # Moved to the background, which gives it a new id. This one would be a second copy.
+                moved = VillageEvent(kind=EventKind.SESSION_END, reason="continued in another session", **base)
             case "ai-title":
                 title = rec.get("aiTitle")
                 if title:
@@ -210,6 +212,8 @@ def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime
                         tokens_out=tokens_out,
                         **base,
                     )
+    if moved:
+        yield moved
 
 
 @dataclass(frozen=True, slots=True)
@@ -356,35 +360,40 @@ def _cursor_cwd(path: Path) -> str | None:
     return str(candidate)
 
 
-# -- what happened in a session ---------------------------------------------------------
+# -- a session's chat, drawn the way Claude Code draws it -------------------------------
+#
+# Used for every agent whose terminal cannot be read straight off a tmux pane. The layout and
+# colours copy what Claude Code prints: `❯` prompts on a grey bar, `●` replies, tool calls
+# with a bullet that turns green or red, and results under `⎿` cut to three lines.
+
+#: Result lines Claude Code shows before collapsing the rest.
+RESULT_LINES = 3
+
+_PROMPT_BG = 237
+_WHITE, _GREY, _GREEN, _RED, _CODE = 231, 246, 114, 203, 153
+
+#: What Claude Code calls a tool on screen, where that differs from its API name.
+_TOOL_LABELS = {"Edit": "Update", "MultiEdit": "Update", "Grep": "Search", "Glob": "Search", "WebFetch": "Fetch"}
+#: Tools whose call shows one bare argument instead of `key: value` pairs.
+_MAIN_ARG = {
+    "Bash": "command",
+    "Read": "file_path",
+    "Write": "file_path",
+    "Edit": "file_path",
+    "MultiEdit": "file_path",
+    "NotebookEdit": "notebook_path",
+    "WebFetch": "url",
+    "Skill": "skill",
+}
+_PATH_ARGS = {"file_path", "notebook_path"}
+_HEADING = re.compile(r"#{1,6} +(.+)")
+_INLINE = re.compile(r"\*\*(.+?)\*\*|`([^`]+)`")
+_SLASH = re.compile(r"<command-name>(.*?)</command-name>", re.DOTALL)
+_SLASH_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 
 
-@dataclass(frozen=True, slots=True)
-class Turn:
-    """One round trip: what the agent was asked, and what it said when it finished."""
-
-    at: datetime | None
-    ask: str
-    #: The agent's own closing words for this turn. None while the turn is still running.
-    outcome: str | None
-    tool_calls: int
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "at": self.at.isoformat() if self.at else None,
-            "ask": self.ask,
-            "outcome": self.outcome,
-            "toolCalls": self.tool_calls,
-        }
-
-
-def session_narrative(session_id: str, source: Source, limit: int = 40) -> list[Turn]:
-    """A readable account of a session, taken from the agent's own words.
-
-    No model is asked for this. The closing text of every turn is already the agent reporting
-    what it just did - these transcripts are full of lines like "All 1319 tests pass now, I'll
-    fold the fix into the feature commit" - so pairing each prompt with the text that ends the
-    turn it caused gives a summary for free.
+def session_screen(session_id: str, source: Source) -> list[Line]:
+    """A session's chat as styled lines (see `screen.py`), newest at the bottom.
 
     Empty when there is no transcript, which is the honest answer for a session the village
     only ever saw through hooks.
@@ -392,13 +401,19 @@ def session_narrative(session_id: str, source: Source, limit: int = 40) -> list[
     path = transcript_for(session_id, source)
     if path is None:
         return []
-    reader = _claude_steps if source is Source.CLAUDE else _cursor_steps
+    chat = _Chat()
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            turns = _fold_turns(reader(handle))
+            for raw in handle:
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    chat.claude(rec) if source is Source.CLAUDE else chat.cursor(rec)
     except OSError:
         return []
-    return turns[-limit:]
+    return chat.lines()[-CAPTURE_LINES:]
 
 
 def transcript_for(session_id: str, source: Source) -> Path | None:
@@ -414,76 +429,194 @@ def transcript_for(session_id: str, source: Source) -> Path | None:
     return next(iter(CURSOR_PROJECTS.glob(f"*/agent-transcripts/*/{session_id}.jsonl")), None)
 
 
-#: What a transcript line contributes to the narrative. `ask` opens a turn, the other two
-#: belong to whichever turn is open.
-Step = tuple[str, Any]
+class _Chat:
+    """Folds transcript records into blocks, one per thing Claude Code prints with a gap after."""
 
+    def __init__(self) -> None:
+        self.blocks: list[list[Line]] = []
+        #: Tool calls still waiting for their result, by id. Parallel calls answer out of order.
+        self.calls: dict[str, tuple[list[Line], str, dict]] = {}
+        self.cwd: str | None = None
 
-def _fold_turns(steps: Iterable[Step]) -> list[Turn]:
-    """Fold a flat stream of steps into turns.
+    def lines(self) -> list[Line]:
+        out: list[Line] = []
+        for block in self.blocks:
+            out += [[], *block] if out else block
+        return out
 
-    Each `said` replaces the previous one, so a turn keeps the *last* thing the agent said.
-    Mid-turn narration ("I'll check the rebuilt file next") is a running commentary; the line
-    that matters is the one it signed off with.
-    """
-    turns: list[Turn] = []
-    for kind, value in steps:
-        if kind == "ask":
-            at, text = value
-            turns.append(Turn(at=at, ask=clip(text, 240) or "", outcome=None, tool_calls=0))
-        elif not turns:
-            continue  # the agent spoke before anything was asked of it: nothing to attach to
-        elif kind == "said":
-            turns[-1] = replace(turns[-1], outcome=clip(value, 400))
-        else:
-            turns[-1] = replace(turns[-1], tool_calls=turns[-1].tool_calls + 1)
-    return turns
-
-
-def _claude_steps(lines: Iterable[str]) -> Iterator[Step]:
-    for line in lines:
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    def claude(self, rec: dict) -> None:
         # Subagent traffic runs on its own thread and would interleave nonsensically here.
-        if not isinstance(rec, dict) or rec.get("isSidechain") or rec.get("isMeta"):
-            continue
-        message = rec.get("message") or {}
-        if rec.get("type") == "user":
-            text = _user_text(message)
-            if text:
-                yield "ask", (_opt_ts(rec.get("timestamp")), text)
-        elif rec.get("type") == "assistant":
-            yield from _blocks(message)
+        if rec.get("isSidechain") or rec.get("isMeta"):
+            return
+        self.cwd = rec.get("cwd") or self.cwd
+        content = (rec.get("message") or {}).get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if not isinstance(content, list):
+            return
+        if rec.get("type") == "assistant":
+            self.assistant(content)
+            return
+        if rec.get("type") != "user":
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_result":
+                self.result(block)
+            elif block.get("type") == "text":
+                self.user_text(str(block.get("text") or ""))
 
-
-def _cursor_steps(lines: Iterable[str]) -> Iterator[Step]:
-    for line in lines:
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
+    def cursor(self, rec: dict) -> None:
         message = rec.get("message") or {}
         if rec.get("role") == "user":
-            text = _cursor_prompt(message)
-            if text:
-                yield "ask", (_opt_ts(rec.get("timestamp")), text)
-        elif rec.get("role") == "assistant":
-            yield from _blocks(message)
+            prompt = _cursor_prompt(message)
+            if prompt:
+                self.prompt(prompt)
+        elif rec.get("role") == "assistant" and isinstance(message.get("content"), list):
+            self.assistant(message["content"])
 
+    def user_text(self, text: str) -> None:
+        slash = _SLASH.search(text)
+        if slash:
+            args = _SLASH_ARGS.search(text)
+            self.prompt(f"{slash.group(1)} {args.group(1) if args else ''}".strip())
+        elif text.startswith("[Request interrupted"):
+            self.blocks.append([_result_line(0, [{"t": "Interrupted by user", "fg": _RED}])])
+        elif text.strip() and not text.lstrip().startswith("<"):
+            self.prompt(text)
 
-def _blocks(message: dict[str, Any]) -> Iterator[Step]:
-    text = _assistant_text(message)
-    if text:
-        yield "said", text
-    content = message.get("content")
-    if isinstance(content, list):
+    def prompt(self, text: str) -> None:
+        bar = {"bg": _PROMPT_BG}
+        self.blocks.append(
+            [
+                [{"t": "❯ " if i == 0 else "  ", **bar}, {"t": line, "fg": _WHITE, **bar}]
+                for i, line in enumerate(text.strip().split("\n"))
+            ]
+        )
+
+    def assistant(self, content: list) -> None:
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_use":
-                yield "tool", None
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and str(block.get("text") or "").strip():
+                lines = str(block["text"]).strip().split("\n")
+                self.blocks.append(
+                    [
+                        [{"t": "●", "fg": _WHITE}, {"t": " "}, *_markdown(line)]
+                        if i == 0
+                        else [{"t": "  "}, *_markdown(line)]
+                        for i, line in enumerate(lines)
+                    ]
+                )
+            elif block.get("type") == "tool_use":
+                name = str(block.get("name") or "")
+                tool_input = block.get("input") if isinstance(block.get("input"), dict) else {}
+                label, args = _tool_call(name, tool_input, self.cwd)
+                first, *more = args.split("\n")
+                lines: list[Line] = [[{"t": "●", "fg": _GREY}, {"t": " "}, {"t": label, "b": 1}, {"t": f"({first}"}]]
+                if more:  # collapsed, like the output below it
+                    lines.append([{"t": f"      {more[0]}{'…' if more[1:] else ''}"}])
+                lines[-1][-1]["t"] += ")"
+                self.blocks.append(lines)
+                self.calls[str(block.get("id"))] = (lines, name, tool_input)
+
+    def result(self, block: dict) -> None:
+        call = self.calls.pop(str(block.get("tool_use_id")), None)
+        if call is None:
+            return
+        lines, name, tool_input = call
+        failed = bool(block.get("is_error"))
+        lines[0][0]["fg"] = _RED if failed else _GREEN
+        output = _result_text(block.get("content"))
+        if failed:
+            shown = f"Error: {output.strip() or 'failed'}".split("\n")
+        else:
+            shown = _summary(name, tool_input, output, self.cwd) or output.rstrip("\n").split("\n")
+            if shown == [""]:
+                shown = ["(No content)"]
+        for i, line in enumerate(shown[:RESULT_LINES]):
+            lines.append(_result_line(i, [{"t": line, "fg": _RED} if failed else {"t": line}]))
+        if len(shown) > RESULT_LINES:
+            lines.append([{"t": f"     … +{len(shown) - RESULT_LINES} lines (ctrl+o to expand)", "d": 1}])
+
+
+def _result_line(index: int, spans: Line) -> Line:
+    return [{"t": "  ⎿  " if index == 0 else "     ", "fg": _GREY}, *spans]
+
+
+def _markdown(text: str) -> Line:
+    """Headings, `**bold**` and `` `code` `` as Claude Code styles them; the markers vanish."""
+    heading = _HEADING.match(text)
+    if heading:
+        return [{"t": heading.group(1), "b": 1}]
+    out: Line = []
+    at = 0
+    for match in _INLINE.finditer(text):
+        if match.start() > at:
+            out.append({"t": text[at : match.start()]})
+        out.append({"t": match.group(1), "b": 1} if match.group(1) else {"t": match.group(2), "fg": _CODE})
+        at = match.end()
+    if at < len(text):
+        out.append({"t": text[at:]})
+    return out
+
+
+def _relative(path: str, cwd: str | None) -> str:
+    if cwd and path.startswith(cwd.rstrip("/") + "/"):
+        return path[len(cwd.rstrip("/")) + 1 :]
+    return path
+
+
+def _tool_call(name: str, tool_input: dict, cwd: str | None) -> tuple[str, str]:
+    """The `Label(args)` Claude Code prints for a call."""
+    if name.startswith("mcp__") and name.count("__") >= 2:
+        _, server, tool = name.split("__", 2)
+        label = f"{server} - {tool} (MCP)"
+    elif name in ("Agent", "Task"):
+        label = str(tool_input.get("subagent_type") or name)
+        return label, str(tool_input.get("description") or "")
+    else:
+        label = _TOOL_LABELS.get(name, name)
+    main = _MAIN_ARG.get(name)
+    if main and main in tool_input:
+        value = str(tool_input[main])
+        return label, _relative(value, cwd) if main in _PATH_ARGS else value
+    return label, ", ".join(f"{k}: {json.dumps(v, ensure_ascii=False)}" for k, v in tool_input.items())
+
+
+def _result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(c.get("text", "")) for c in content if isinstance(c, dict) and c.get("type") == "text")
+    return ""
+
+
+def _summary(name: str, tool_input: dict, output: str, cwd: str | None) -> list[str] | None:
+    """The one-line summary Claude Code shows in place of some tools' raw output."""
+    path = _relative(str(tool_input.get("file_path") or ""), cwd)
+    if name == "Read":
+        return [f"Read {len(output.splitlines())} lines"]
+    if name == "Write":
+        return [f"Wrote {len(str(tool_input.get('content') or '').splitlines())} lines to {path}"]
+    if name in ("Edit", "MultiEdit"):
+        edits = tool_input.get("edits") if name == "MultiEdit" else [tool_input]
+        added = removed = 0
+        for edit in edits if isinstance(edits, list) else []:
+            old = str(edit.get("old_string") or "").splitlines()
+            new = str(edit.get("new_string") or "").splitlines()
+            for line in difflib.ndiff(old, new):
+                added += line.startswith("+ ")
+                removed += line.startswith("- ")
+        return [f"Updated {path} with {added} addition{'s' * (added != 1)} and {removed} removal{'s' * (removed != 1)}"]
+    if name in ("Grep", "Glob"):
+        first = output.split("\n", 1)[0]
+        if first.startswith("Found "):
+            return [first]
+        found = len([line for line in output.splitlines() if line.strip()])
+        return [f"Found {found} {'files' if name == 'Glob' else 'lines'}"]
+    return None
 
 
 def recent_claude_transcripts(within: timedelta, root: Path | None = None) -> list[Path]:

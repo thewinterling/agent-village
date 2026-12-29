@@ -1,10 +1,8 @@
 """What an agent is called, and the plan it is working through.
 
-The name has to say what the session is doing *now*. Claude Code's own title is written once,
-from the opening of the conversation, and an hour later it is often wrong; a third of sessions
-never get one at all. So the name leads with a live title regenerated from the latest prompts,
-falls back to that opening title and then to the plan being followed, and only names the
-branch when the branch says something - `main` does not.
+A session Claude Code has named goes by exactly that name, so it is the same one here and there. A
+third of sessions never get one. Those are named after what they are doing: a live title from the
+latest prompts, then the plan being followed, with the branch when it says something - `main` does not.
 """
 
 from __future__ import annotations
@@ -34,22 +32,18 @@ def agent(**fields) -> Agent:
 
 
 class TestWhatAnAgentIsCalled:
-    def test_the_live_title_leads(self):
+    def test_the_name_claude_code_gave_it_is_used_as_it_is(self):
         named = agent(
             git_branch="feat/ci", live_title="GitHub CI setup", title="Repo move", plan_mentions=(("0067-x", 9),)
         )
+        assert named.display_name() == "Repo move"
+
+    def test_a_name_you_gave_it_still_beats_that(self):
+        assert agent(custom_title="mine", title="Repo move").display_name() == "mine"
+
+    def test_the_live_title_leads_until_claude_code_names_it(self):
+        named = agent(git_branch="feat/ci", live_title="GitHub CI setup", plan_mentions=(("0067-x", 9),))
         assert named.display_name() == "GitHub CI setup - feat/ci"
-
-    def test_the_session_title_leads_until_there_is_a_live_one(self):
-        named = agent(git_branch="feature/blabla-graphql-abc", title="Lint check and push")
-        assert named.display_name() == "Lint check and push - feature/blabla-graphql-abc"
-
-    def test_the_title_wins_over_the_plan(self):
-        """A plan named often enough is a guess about the job; the title was written about it."""
-        named = agent(
-            git_branch="feat/x", title="Lint check and push", plan_mentions=(("0074-remote-oauth-reader", 9),)
-        )
-        assert named.display_name() == "Lint check and push - feat/x"
 
     def test_the_plan_leads_when_there_is_no_title(self):
         named = agent(git_branch="feature/blabla-graphql-abc", plan_mentions=(("0067-graphql-schema-migration", 9),))
@@ -85,9 +79,6 @@ class TestTheSubtitle:
     def test_the_title_is_not_printed_twice(self):
         """With nothing newer the title leads the name, so repeating it underneath says nothing."""
         assert agent(git_branch="main", title="Lint check and push").subtitle() is None
-
-    def test_the_opening_title_shows_once_a_live_one_has_taken_the_name(self):
-        assert agent(live_title="Push it", title="Lint check and push").subtitle() == "Lint check and push"
 
 
 class TestReadingAPlanName:

@@ -1,8 +1,8 @@
-"""Live titles: a few words saying what each session is doing now.
+"""Live titles: a few words saying what a session is doing, for those Claude Code has not named.
 
-Claude Code titles a session once, from how the conversation opened, and a long session moves
-on from that within the hour. A third of sessions never get a title at all. So the daemon asks
-a small model for a fresh one from the latest prompts whenever a new prompt comes in.
+A third of sessions never get a title from Claude Code. For those the daemon asks a small model
+for one from the latest prompts whenever a new prompt comes in. Once Claude Code names the
+session that name is used, and nothing more is asked.
 
 The model is reached through the `claude` CLI in print mode, which runs on the same login as
 every other session and needs no API key. It is started with hooks off, no tools, no settings
@@ -51,7 +51,8 @@ class TitlerConfig:
     #: Off unless the CLI turns it on, so tests and library use never spawn a model call.
     enabled: bool = False
     model: str = "haiku"
-    min_interval: timedelta = timedelta(minutes=3)
+    #: Long enough that a name stays put while you work with it, short enough to follow a new topic.
+    min_interval: timedelta = timedelta(minutes=30)
     timeout_s: float = 60.0
     workers: int = 2
     command: tuple[str, ...] = field(default=("claude",))
@@ -64,8 +65,6 @@ def titling_prompt(agent: Agent) -> str:
         where += f", branch {agent.git_branch}"
     lines = [f"Recent requests from one coding-agent session in {where}, oldest first:"]
     lines += [f"- {clip(' '.join(p.split()), _PROMPT_CLIP)}" for p in agent.recent_prompts]
-    if agent.title:
-        lines.append(f"(The session opened as: {agent.title})")
     lines += [
         "",
         (
@@ -171,7 +170,7 @@ class Titler:
         self._asked.pop(session_id, None)
 
     def _due(self, agent: Agent, now: datetime) -> bool:
-        if agent.state in _IDLE_STATES or agent.is_subagent or not agent.recent_prompts:
+        if agent.title or agent.state in _IDLE_STATES or agent.is_subagent or not agent.recent_prompts:
             return False
         if agent.session_id in self._in_flight:
             return False

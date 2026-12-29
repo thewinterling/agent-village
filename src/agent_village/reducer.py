@@ -53,6 +53,10 @@ class ReducerConfig:
 
 DEFAULT_CONFIG = ReducerConfig()
 
+#: What a session is called or linked to. Nothing the agent does, and often without a time of its own,
+#: so it does not count as the last time the session was active.
+_LABEL_KINDS = frozenset({EventKind.TITLE, EventKind.LIVE_TITLE, EventKind.RENAME, EventKind.PR_LINK})
+
 #: Events that prove the agent is alive and therefore clear an *inferred* waiting guess.
 _ACTIVITY_KINDS = frozenset(
     {
@@ -115,7 +119,7 @@ def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
     """
     return replace(
         agent,
-        last_event_at=max(agent.last_event_at, event.ts),
+        last_event_at=agent.last_event_at if event.kind in _LABEL_KINDS else max(agent.last_event_at, event.ts),
         cwd=event.cwd or agent.cwd,
         git_branch=event.git_branch or agent.git_branch,
         model=event.model or agent.model,
@@ -123,7 +127,8 @@ def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
         pid=event.pid if event.pid is not None else agent.pid,
         agent_type=event.agent_type or agent.agent_type,
         parent_session_id=event.parent_session_id or agent.parent_session_id,
-        title=event.title or agent.title,
+        # A live title is ours, and must not pass for the name Claude Code gave the session.
+        title=agent.title if event.kind is EventKind.LIVE_TITLE else event.title or agent.title,
     )
 
 

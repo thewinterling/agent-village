@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from agent_village.adapters import parse_spool_line
-from agent_village.models import AgentState, Source, World
+from agent_village.models import AgentState, EventKind, Source, VillageEvent, World
 from agent_village.reducer import ReducerConfig, apply, tick
 from conftest import at, claude_line, cursor_line
 
@@ -429,3 +429,12 @@ class TestSourceTagging:
         world = play(claude_line("Stop", at(0)), cursor_line("stop", at(0), status="completed"))
         sources = {a.source for a in world.agents.values()}
         assert sources == {Source.CLAUDE, Source.CURSOR}
+
+
+class TestLastActive:
+    @pytest.mark.parametrize("kind", [EventKind.TITLE, EventKind.LIVE_TITLE, EventKind.RENAME, EventKind.PR_LINK])
+    def test_being_named_or_linked_is_not_activity(self, kind):
+        """Title records carry no time of their own, so a restart would make every session look fresh."""
+        said = VillageEvent(Source.CLAUDE, "s", EventKind.PROMPT_SUBMIT, at(0), text="go")
+        named = VillageEvent(Source.CLAUDE, "s", kind, at(600), title="Shop fix", text="Shop fix", pr_url="https://x/1")
+        assert only(apply(apply(World(), said), named)).last_event_at == at(0)
