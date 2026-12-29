@@ -144,18 +144,14 @@ def visible_rows(
     expanded: Container[str] = (),
     sleeping_open: bool = False,
     selected: str | None = None,
-    room: int = 0,
 ) -> list[dict]:
     """The rows of the list: a group (it has a `label`) followed by its agents, in the daemon's order.
 
-    Subagents are folded into their parent. The sleeping group shows its newest `room` agents until
-    it is opened. The selected agent is always there, so reading a result cannot make its row vanish.
+    Subagents are folded into their parent and the sleeping group is collapsed until opened. The selected agent is always there, so reading a result cannot make its row vanish.
     Dismissed ones are left out, which the daemon keeps a moment longer for the village to show them leave.
     """
     agents = [a for a in agents if a.get("state") != "gone"]
     ids = {a["sessionId"] for a in agents}
-    asleep = [a["sessionId"] for a in agents if a.get("group") == "sleeping" and a.get("parentSessionId") not in ids]
-    awake = {*asleep[: max(0, room)]}
 
     def shown(agent: dict) -> bool:
         if agent["sessionId"] == selected:
@@ -163,7 +159,7 @@ def visible_rows(
         parent = agent.get("parentSessionId")
         if parent in ids and parent not in expanded:
             return False
-        return sleeping_open or agent.get("group") != "sleeping" or (parent or agent["sessionId"]) in awake
+        return sleeping_open or agent.get("group") != "sleeping"
 
     rows: list[dict] = []
     for group in groups:
@@ -443,8 +439,6 @@ class Top:
     expanded: frozenset[str] = frozenset()
     sleeping_open = False
     groups: Sequence[dict] = ()
-    #: Rows the list had when it was last drawn. What is left of them goes to sleeping sessions.
-    list_h = 0
     #: Who needed you at the last poll. None before the first one, which is no news.
     needing: frozenset[str] | None = None
     muted = False
@@ -541,10 +535,7 @@ class Top:
         return [r["sessionId"] for r in self.rows() if "sessionId" in r] + ([] if self.focus_detail else [NEW])
 
     def rows(self) -> list[dict]:
-        """The list's rows, with as many sleeping sessions as fit under the others."""
-        folded = (self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
-        spare = self.list_h - len(visible_rows(*folded)) - 2  # the row for a new session, and the gap above it
-        return visible_rows(*folded, room=spare)
+        return visible_rows(self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
 
     def _alert(self) -> None:
         """One bell when agents start needing you, and their number in the tmux window's name.
@@ -639,8 +630,7 @@ class Top:
             self._detail(2, LIST_W + 2, body_h - 2, width - LIST_W - 4)
             return True
         # Roomy even when it is short, and up to half the window when it is long.
-        rows = visible_rows(self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
-        list_h = max(5, body_h * 2 // 5, min(len(rows) + 4, body_h // 2))
+        list_h = max(5, body_h * 2 // 5, min(len(self.rows()) + 4, body_h // 2))
         self._list(1, 0, list_h, width)
         self._box(1 + list_h, 0, body_h - list_h, width, " details ", False)
         self._detail(2 + list_h, 2, body_h - list_h - 2, width - 4)
@@ -769,7 +759,7 @@ class Top:
         s = self.screen
         widths = column_widths(w)
         s.addstr(y, x, format_row([c for c, _ in COLUMNS], widths), curses.A_BOLD | self.colour.get("dim", 0))
-        self.list_h = room = h - 1
+        room = h - 1
         lines = self.rows()
         total = len(lines) + 1  # and the row for a new session
         picked = (i for i, r in enumerate(lines) if r.get("sessionId") == self.selected)
@@ -782,12 +772,11 @@ class Top:
             gap = 1 if total < room else 0  # set apart from the agents when there is room
             s.addstr(y + total - top + gap, x, fit(NEW_ROW, w), attr)
         subagents = Counter(a.get("parentSessionId") for a in self.agents if a.get("state") != "gone")
-        shown = sum(r.get("group") == "sleeping" for r in lines)
         for i, agent in enumerate(lines[top : top + room], start=y + 1):
             if "label" in agent:
                 title = f"{agent['label']} {agent['count']}"
-                if agent["id"] == "sleeping" and shown < agent["count"]:
-                    title += "  alt+z all  alt+/ find"
+                if agent["id"] == "sleeping" and not self.sleeping_open:
+                    title += "  alt+z show  alt+/ find"
                 s.addstr(i, x, fit(title, w), curses.A_BOLD | self.colour.get(agent["colourOf"], 0))
                 continue
             cells = row_cells(agent, now, subagents[agent["sessionId"]])

@@ -67,7 +67,7 @@ actions:
 |                    | `alt+→` on the list's last row does the same.                                   |
 | `alt+r`            | Rename, in Claude Code too when it is idle.                                     |
 | `alt+s`, `alt+d`   | Stop, dismiss. Both ask first, and only `y` goes ahead.                         |
-| `alt+z`, `alt+e`   | Show all sleeping sessions, the selected agent's subagents.                     |
+| `alt+z`, `alt+e`   | Show or hide sleeping sessions, and the selected agent's subagents.             |
 | `alt+m`            | Mute the bell.                                                                  |
 | `alt+u`            | Show or hide the token usage chart, hidden by default.                          |
 | `alt+q`            | Quit.                                                                           |
@@ -91,7 +91,8 @@ The terminal bell rings once when an agent starts needing you, unless its chat i
 `agent-top`'s tmux window says how many do.
 
 Opening a closed session shows its chat, and `enter` resumes it in the folder it was started in, in a
-tmux window of its own. The list shows as many of them as fit, newest first.
+tmux window of its own. They are folded away in the list until `alt+z`, and `alt+/` finds
+any of them by name.
 
 Other sessions are read only, with the reason in the title. `↑↓`, `PgUp`/`PgDn` and `Home`/`End`
 scroll them.
@@ -251,7 +252,7 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 496 tests
+.venv/bin/pytest          # 495 tests
 cd web && npx vitest run  # 116 tests
 ```
 

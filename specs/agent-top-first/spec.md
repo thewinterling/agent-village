@@ -31,7 +31,7 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 
 - Every Claude session with a saved transcript is resumable from `agent-top`. The village adds no time limit. Claude Code's own cleanup decides when a session is gone.
 - Closing a session moves it to Sleeping instead of removing it.
-- The list shows as many sleeping sessions as fit, newest first. `alt+/` searches all sessions by name, including those not shown and dismissed ones.
+- `alt+z` shows the sleeping sessions, newest first. `alt+/` searches all sessions by name, including those not shown and dismissed ones.
 - Opening a closed session shows its chat, and `enter` there resumes it in its original folder, in a new tmux window.
 - `alt+n` starts a session: pick a recent folder or type a path. Claude starts there in a new tmux window with the normal settings.
 - Subagents and automated runs (`claude -p`, such as the live title calls) do not become sleeping sessions.
