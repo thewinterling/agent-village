@@ -19,45 +19,37 @@ import os
 import re
 import select
 import shutil
+import signal
 import sys
 import textwrap
 import time
 import urllib.error
 import urllib.request
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Container, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-from .control import background_job
+from .control import background_job, running_sessions
 from .screen import Line, nearest_256
-from .terminal import Frame, Terminal
+from .terminal import Frame, Terminal, WindowName, restore_sizes
 
-#: The header's counts, most urgent first. Kept in step with `STATE_ORDER` in web/src/hud.ts.
-STATE_ORDER = ("waiting", "blocked", "working", "thinking", "compacting", "done", "sleeping")
-
-NEEDS_YOU = ("waiting", "blocked")
-MID_TURN = (*NEEDS_YOU, "working", "thinking", "compacting")
 #: States in which Claude sits at its prompt with nothing to do.
-IDLE = ("done", "sleeping", "spawning")
+IDLE = ("done", "failed", "sleeping", "spawning")
 
-#: Kept in step with `STATE_COLOUR` in web/src/zones.ts.
+#: The one copy of the colours, shared with the web build.
 STATE_COLOUR = {
-    "spawning": 0xC3CAD8,
-    "thinking": 0xB0B4FF,
-    "working": 0x8FC4FF,
-    "waiting": 0xFFD089,
-    "blocked": 0xFF9AA2,
-    "compacting": 0xD2A8FF,
-    "done": 0x87E6B0,
-    "sleeping": 0x7E86B5,
-    "gone": 0x6A7183,
+    state: int(colour[1:], 16)
+    for state, colour in json.loads(Path(__file__).with_name("state_colours.json").read_text(encoding="utf-8")).items()
 }
 
 #: The list's last row, which starts a session instead of opening one. Selected like an agent.
 NEW = "new"
 NEW_ROW = "+ new claude session"
-ACTION_KEYS = "n new  r rename  s stop  d dismiss  u usage  q quit"
+ACTION_KEYS = (
+    "a needs you  / find  n new  r rename  s stop  d dismiss  z sleeping  e subagents  m mute  u usage  q quit"
+)
 LIST_KEYS = "alt + ↑↓ select  → open chat  " + ACTION_KEYS
 CHAT_KEYS = "alt + ← list  ↑↓ other agent  " + ACTION_KEYS
 #: What the keys without alt do in an open chat: they are Claude's, except for paging.
@@ -79,13 +71,19 @@ ECHO_S = 0.02
 ALT_UP, ALT_DOWN, ALT_RIGHT, ALT_LEFT = (b"\x1b[1;3" + arrow for arrow in (b"A", b"B", b"C", b"D"))
 #: What curses calls them.
 ALT_ARROW_NAMES = {b"kUP3": ALT_UP, b"kDN3": ALT_DOWN, b"kRIT3": ALT_RIGHT, b"kLFT3": ALT_LEFT}
-ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q = ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduq")
+ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduqazem/")
+ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_SLASH = ALT_LETTERS
 #: The ones a live chat keeps. There is nothing further right, so Claude gets that arrow.
-OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduq])")
+OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazem/])")
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
+#: Without a key for this long you may have walked away, so an open chat rings the bell like any other.
+AWAY_S = 60.0
 #: Same pace as the web strip; the series moves a minute at a time.
 USAGE_POLL_S = 15.0
+#: From this width on, the details are next to the list instead of under it.
+SIDE_BY_SIDE = 140
+LIST_W = 62
 #: Rows the token chart gets, eight bar heights each.
 CHART_H = 2
 
@@ -126,34 +124,64 @@ class Daemon:
             # No Origin header: the daemon reads that as a non-browser client, which this is.
             headers={"content-type": "application/json", "x-village-token": self._token},
         )
-        return self._call(request)
+        try:
+            return self._call(request)
+        except RuntimeError:
+            self._token = None  # a restarted daemon has a new one; the next attempt fetches it
+            raise
 
     def act(self, session_id: str, action: str, payload: dict | None = None) -> Any:
         return self.post(f"/api/agents/{urllib.request.quote(session_id, safe='')}/{action}", payload)
 
-    def detail(self, session_id: str) -> dict:
-        return self.get(f"/api/agents/{urllib.request.quote(session_id, safe='')}")
+    def detail(self, session_id: str, screen: bool = True) -> dict:
+        return self.get(
+            f"/api/agents/{urllib.request.quote(session_id, safe='')}" + ("" if screen else "?screen=false")
+        )
 
 
 # -- what goes on screen, kept free of curses so it can be tested ---------------------------
 
 
-def order(agents: list[dict]) -> list[dict]:
-    """Last active first. Those in the middle of a turn are active now, so they lead, newest session first.
+def visible_rows(
+    agents: Sequence[dict],
+    groups: Sequence[dict],
+    expanded: Container[str] = (),
+    sleeping_open: bool = False,
+    selected: str | None = None,
+    room: int = 0,
+) -> list[dict]:
+    """The rows of the list: a group (it has a `label`) followed by its agents, in the daemon's order.
 
-    Those are not told apart by their last event: with two at work it changes hands every second, and
-    so would their rows.
-
-    Leaves out dismissed and ended ones, which the daemon keeps a moment longer for the village to show
-    them leave. Also leftovers: no prompt was ever sent and no process is behind them, as after `/clear`.
+    Subagents are folded into their parent. The sleeping group shows its newest `room` agents until
+    it is opened. The selected agent is always there, so reading a result cannot make its row vanish.
+    Dismissed ones are left out, which the daemon keeps a moment longer for the village to show them leave.
     """
-    shown = [a for a in agents if a.get("state") != "gone" and (a.get("lastPrompt") or a.get("pid"))]
+    agents = [a for a in agents if a.get("state") != "gone"]
+    ids = {a["sessionId"] for a in agents}
+    asleep = [a["sessionId"] for a in agents if a.get("group") == "sleeping" and a.get("parentSessionId") not in ids]
+    awake = {*asleep[: max(0, room)]}
 
-    def recency(agent: dict) -> tuple:
-        now = agent.get("state") in MID_TURN
-        return now, "" if now else agent.get("lastEventAt") or "", agent.get("spawnedAt") or "", agent["sessionId"]
+    def shown(agent: dict) -> bool:
+        if agent["sessionId"] == selected:
+            return True
+        parent = agent.get("parentSessionId")
+        if parent in ids and parent not in expanded:
+            return False
+        return sleeping_open or agent.get("group") != "sleeping" or (parent or agent["sessionId"]) in awake
 
-    return sorted(shown, key=recency, reverse=True)
+    rows: list[dict] = []
+    for group in groups:
+        if group["count"]:
+            rows.append(group)
+            rows += [a for a in agents if a.get("group") == group["id"] and shown(a)]
+    known = {g["id"] for g in groups}
+    return rows + [a for a in agents if a.get("group") not in known]
+
+
+def matching(sessions: list[dict], text: str) -> list[dict]:
+    """The sessions that have every typed word in their name, repo or account."""
+    words = text.lower().split()
+    return [s for s in sessions if all(w in f"{s['name']} {s.get('repo')} {s.get('account')}".lower() for w in words)]
 
 
 def dur(seconds: float) -> str:
@@ -162,7 +190,9 @@ def dur(seconds: float) -> str:
         return f"{s}s"
     if s < 3600:
         return f"{s // 60}m{s % 60:02d}s"
-    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    if s < 86400:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600:02d}h"
 
 
 def tokens(n: int) -> str:
@@ -247,9 +277,12 @@ def column_widths(total: int) -> list[int]:
     return [max(MIN_NAME, left) if name == "NAME" else width for name, width in widths.items()]
 
 
-def row_cells(agent: dict, now: datetime | None = None) -> list[str]:
+def row_cells(agent: dict, now: datetime | None = None, subagents: int = 0) -> list[str]:
     state = agent.get("state", "") + ("?" if agent.get("waitingInferred") else "")
-    name = ("↳ " if agent.get("isSubagent") else "") + (agent.get("name") or agent.get("sessionId", ""))
+    mark = "● " if agent.get("unread") else "↳ " if agent.get("isSubagent") else ""
+    if agent.get("account") and not agent.get("isSubagent"):
+        mark += f"{agent['account']} · "
+    name = mark + (f"+{subagents} " if subagents else "") + (agent.get("name") or agent.get("sessionId", ""))
     repo = agent.get("repo") or ""
     if agent.get("gitBranch"):
         repo = f"{repo}:{agent['gitBranch']}" if repo else agent["gitBranch"]
@@ -272,6 +305,11 @@ def format_row(cells: list[str], widths: list[int]) -> str:
 #: Span styles for the drawer's own lines, in the same shape as the terminal's (see screen.py).
 DIM = {"fg": 244}
 HEAD = {"b": 1, "fg": 244}
+
+
+def faded(span: dict) -> dict:
+    """A span for a pane you are not in: plain text in grey, and what has a colour keeps it, but dimmer."""
+    return {**DIM, **span, "b": 0, "d": 1 if "fg" in span else 0}
 
 
 def wrap(line: Line, width: int) -> list[Line]:
@@ -350,16 +388,34 @@ def detail_lines(d: dict, width: int) -> list[Line]:
     if d.get("subtitle"):
         para(d["subtitle"], DIM)
     chips = [f"{d.get('state')}{' (inferred)' if d.get('waitingInferred') else ''} · {dur(d.get('stateAgeS') or 0)}"]
-    chips += [c for c in (d.get("source"), d.get("model")) if c]
+    spent = tokens(int(d.get("tokensIn") or 0) + int(d.get("tokensOut") or 0))
+    chips += [c for c in (d.get("account"), d.get("source"), d.get("model"), d.get("permissionMode")) if c]
+    chips.append(f"{spent} tokens")
     if d.get("isSubagent"):
         chips.append(f"subagent: {d['agentType']}" if d.get("agentType") else "subagent")
     rgb = STATE_COLOUR.get(d.get("state") or "")
-    para("  ".join(chips), {"fg": xterm256(rgb)} if rgb is not None else None)
+    colour = {"fg": xterm256(rgb)} if rgb is not None else None
+    para("  ".join(chips), colour)
+    if d.get("why"):
+        para(d["why"], colour)
+    if d.get("cwd"):
+        para(d["cwd"] + (f"  on {d['gitBranch']}" if d.get("gitBranch") else ""), DIM)
 
     if d.get("prLinks"):
         out += [[], [{"t": f"MERGE REQUESTS ({len(d['prLinks'])})", **HEAD}]]
         for p in d["prLinks"]:
             para(f"  {'!' + str(p['number']) if p.get('number') else 'MR'}  {p.get('url')}")
+    if d.get("recentTools"):
+        out += [[], [{"t": "RECENT TOOLS", **HEAD}]]
+        for tool in d["recentTools"][-5:]:
+            failed = "" if tool.get("ok") is not False else "  failed"
+            out.append(
+                [{"t": fit(f"  {tool.get('name')}  {tool.get('detail') or ''}".rstrip() + failed, width).rstrip()}]
+            )
+    if d.get("filesTouched"):
+        out += [[], [{"t": "FILES TOUCHED", **HEAD}]]
+        for path in d["filesTouched"][-5:]:
+            para("  " + path)
     if d.get("resumeCommand"):
         out += [[], [{"t": "RESUME", **HEAD}]]
         para("  " + d["resumeCommand"])
@@ -392,6 +448,21 @@ def xterm256(rgb: int) -> int:
 
 
 class Top:
+    #: Parents whose subagents are unfolded, and whether all of the sleeping group is.
+    expanded: frozenset[str] = frozenset()
+    sleeping_open = False
+    groups: Sequence[dict] = ()
+    #: Rows the list had when it was last drawn. What is left of them goes to sleeping sessions.
+    list_h = 0
+    #: Who needed you at the last poll. None before the first one, which is no news.
+    needing: frozenset[str] | None = None
+    #: Those of them that have had their bell, or were seen in an open chat.
+    heard: frozenset[str] = frozenset()
+    last_key = 0.0
+    muted = False
+    #: The tmux window it runs in, when it does.
+    window: WindowName | None = None
+
     def __init__(self, screen: curses.window, daemon: Daemon) -> None:
         self.screen = screen
         self.daemon = daemon
@@ -410,6 +481,8 @@ class Top:
         #: was when scrolling up began, so the text holds still while you read.
         self.terminal: Terminal | None = None
         self.history: list[Line] = []
+        #: The selected agent's pane while you are in the list. It is only looked at, never typed into.
+        self.preview: Terminal | None = None
         self.alternate = False
         self.detail_h = 10
         #: The scroll position that shows the newest line, as of the last draw.
@@ -445,9 +518,11 @@ class Top:
             self._next_poll = now + POLL_S
             try:
                 world = self.daemon.get("/api/world")
-                self.agents = order(world.get("agents") or [])
+                self.agents = world.get("agents") or []
+                self.groups = world.get("groups") or []
                 self.stats = world.get("stats") or {}
                 self.status = "live"
+                self._alert()
             except RuntimeError as error:
                 self.status = str(error)
             ids = self._ids()
@@ -470,14 +545,52 @@ class Top:
                 pass  # keep the last series; the header already says the daemon is unreachable
         if self.selected not in (None, NEW) and not self.terminal and (force or now >= self._next_detail):
             self._next_detail = now + POLL_S
+            self.preview = None if self.focus_detail else self._terminal_of(self.current() or {})
             try:
-                self.detail = self.daemon.detail(self.selected)
+                self.detail = self.daemon.detail(self.selected, screen=self.preview is None)
             except RuntimeError as error:
                 self.detail = {"sessionId": self.selected, "name": "(unavailable)", "subtitle": str(error)}
 
     def _ids(self) -> list[str]:
         """What can be selected: every agent, and in the list the row for a new session."""
-        return [a["sessionId"] for a in self.agents] + ([] if self.focus_detail else [NEW])
+        return [r["sessionId"] for r in self.rows() if "sessionId" in r] + ([] if self.focus_detail else [NEW])
+
+    def rows(self) -> list[dict]:
+        """The list's rows, with as many sleeping sessions as fit under the others."""
+        folded = (self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
+        spare = self.list_h - len(visible_rows(*folded)) - 2  # the row for a new session, and the gap above it
+        return visible_rows(*folded, room=spare)
+
+    def _alert(self) -> None:
+        """One bell per agent that starts needing you, and their number in the tmux window's name.
+
+        A parent speaks for its subagents, and a guess is not worth a sound. The open chat is in front of
+        you, so it only rings once you have pressed no key for a while and may not be there.
+        """
+        needing = frozenset(
+            a["sessionId"] for a in self.agents if a.get("group") == "needs_you" and not a.get("isSubagent")
+        )
+        if self.needing is None:
+            self.heard = needing
+        guesses = {a["sessionId"] for a in self.agents if a.get("waitingInferred")}
+        here = self.focus_detail and time.monotonic() - self.last_key < AWAY_S
+        news = needing - self.heard - guesses - ({self.selected} if here else set())
+        if news and not self.muted:
+            curses.beep()
+        self.heard = (self.heard & needing) | news
+        self.needing = needing
+        if self.window:
+            self.window.show(len(needing))
+
+    def _read(self) -> None:
+        """A key in an open chat: you are looking at it, so it is no longer news. Being on screen is not enough."""
+        self.last_key = time.monotonic()
+        if self.focus_detail and self.selected in (self.needing or ()):
+            self.heard |= {self.selected}
+        if self.focus_detail and (self.current() or {}).get("unread"):
+            with contextlib.suppress(RuntimeError):  # the next key tries again
+                self.daemon.act(self.selected, "read")
+                self._next_poll = 0
 
     def current(self) -> dict | None:
         return next((a for a in self.agents if a["sessionId"] == self.selected), None)
@@ -497,7 +610,7 @@ class Top:
         if self.terminal or not claude or not (job := background_job(self.selected or "")):
             return
         height, width = self.screen.getmaxyx()
-        self.terminal = Terminal.attach(job, claude, (width, height - 2))
+        self.terminal = Terminal.attach(job, claude, (width, height - 3))
 
     def _detach(self) -> None:
         if self.terminal:
@@ -536,24 +649,38 @@ class Top:
         keys = LIST_KEYS
         if self.focus_detail:
             keys = READ_ONLY_KEYS if not self.terminal else LIVE_KEYS if self.follow else SCROLLED_KEYS
+        if self.status != "live" and not self.agents:
+            keys = "nothing to show without the daemon. start it with: villaged"
         s.addstr(height - 1, 0, fit(self.note or keys, width - 1), 0 if self.note else self.colour.get("dim", 0))
         if self.focus_detail:
-            # Reading a chat hides the list, so the session gets every row there is.
+            # An open chat gets the whole window, so there is nothing else to look at.
             self._chat(1, body_h, width)
             return True
+        if width >= SIDE_BY_SIDE:
+            self._list(1, 0, body_h, LIST_W)
+            self._box(1, LIST_W, body_h, width - LIST_W, " details ", False)
+            self._detail(2, LIST_W + 2, body_h - 2, width - LIST_W - 4)
+            return True
         # Roomy even when it is short, and up to half the window when it is long.
-        list_h = max(5, body_h * 2 // 5, min(len(self.agents) + 4, body_h // 2))
-        self._box(1, 0, list_h, width, f" agents ({len(self.agents)}) ")
-        self._table(2, 1, list_h - 2, width - 2)
+        rows = visible_rows(self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
+        list_h = max(5, body_h * 2 // 5, min(len(rows) + 4, body_h // 2))
+        self._list(1, 0, list_h, width)
         self._box(1 + list_h, 0, body_h - list_h, width, " details ", False)
         self._detail(2 + list_h, 2, body_h - list_h - 2, width - 4)
         return True
+
+    def _list(self, y: int, x: int, h: int, w: int) -> None:
+        there = sum(not a.get("isSubagent") and a.get("state") != "gone" for a in self.agents)
+        self._box(y, x, h, w, f" agents ({there}){' · muted' if self.muted else ''} ")
+        self._table(y + 1, x + 1, h - 2, w - 2)
 
     def _chat(self, y: int, h: int, w: int) -> None:
         """The open chat: the agent's own terminal, or its transcript when there is none to show.
 
         No side borders: the agent's terminal is often exactly this wide, and would wrap for them.
         """
+        if self.terminal and self.follow:
+            self.terminal.fit(w, h - 1)
         frame = self.terminal.view() if self.terminal and self.follow else None
         if self.terminal and self.follow and not frame:
             self._ended()
@@ -574,7 +701,9 @@ class Top:
                 self._scroll(self.history, y + 1, 0, h - 1, w)
             else:
                 self._detail(y + 1, 0, h - 1, w)
-                if detail.get("canPrompt") is False:
+                if detail.get("closed"):
+                    title += "· closed, enter resumes it "
+                elif detail.get("canPrompt") is False:
                     title += f"· read only: {detail.get('promptBlockedReason')} "
             if below := self.detail_bottom - self.detail_scroll:
                 title += f"· ↓ {below} more line{'s' if below != 1 else ''} "
@@ -623,11 +752,10 @@ class Top:
         s = self.screen
         s.addstr(0, 0, " Agent Village ", curses.A_BOLD | curses.A_REVERSE)
         x = 16
-        counts = Counter(agent["state"] for agent in self.agents)
-        for state in STATE_ORDER:
-            if counts[state] and x < width - 20:
-                label = f" ● {state} {counts[state]} "
-                s.addstr(0, x, label, self.colour.get(state, 0))
+        for group in self.groups:
+            if group["count"] and x < width - 24:
+                label = f" ● {group['label']} {group['count']} "
+                s.addstr(0, x, label, self.colour.get(group["colourOf"], 0))
                 x += len(label)
         status = f" {self.status} "
         live = self.status == "live"
@@ -636,7 +764,7 @@ class Top:
             0,
             x,
             fit(status, width - x - 1),
-            self.colour["done" if live else "blocked"] if self.colour else 0,
+            self.colour["done" if live else "failed"] if self.colour else 0,
         )
 
     def _footer(self, y: int, width: int, h: int) -> None:
@@ -664,31 +792,47 @@ class Top:
         s = self.screen
         widths = column_widths(w)
         s.addstr(y, x, format_row([c for c, _ in COLUMNS], widths), curses.A_BOLD | self.colour.get("dim", 0))
-        rows = h - 1
-        ids = self._ids()
-        at = ids.index(self.selected) if self.selected in ids else 0
-        top = max(0, min(at - rows // 2, len(ids) - rows))
+        self.list_h = room = h - 1
+        lines = self.rows()
+        total = len(lines) + 1  # and the row for a new session
+        picked = (i for i, r in enumerate(lines) if r.get("sessionId") == self.selected)
+        at = len(lines) if self.selected == NEW else next(picked, 0)
+        top = max(0, min(at - room // 2, total - room))
         now = datetime.now(UTC)
-        if len(ids) <= top + rows:
-            attr = curses.A_REVERSE if self.selected == NEW else self.colour.get("dim", 0)
-            gap = 1 if len(ids) < rows else 0  # set apart from the agents when there is room
-            s.addstr(y + len(ids) - top + gap, x, fit(NEW_ROW, w), attr)
-        for i, agent in enumerate(self.agents[top : top + rows]):
-            line = format_row(row_cells(agent, now), widths)
-            chosen = agent["sessionId"] == self.selected
-            attr = curses.A_REVERSE if chosen else 0
-            if agent.get("state") in NEEDS_YOU:  # it need not be on top, so the whole row has to stand out
-                attr |= curses.A_BOLD | self.colour.get(agent["state"], 0)
-            s.addstr(y + 1 + i, x, line, attr)
+        dim = self.colour.get("dim", 0)
+        if total <= top + room:
+            attr = curses.A_REVERSE if self.selected == NEW else dim
+            gap = 1 if total < room else 0  # set apart from the agents when there is room
+            s.addstr(y + total - top + gap, x, fit(NEW_ROW, w), attr)
+        subagents = Counter(a.get("parentSessionId") for a in self.agents if a.get("state") != "gone")
+        shown = sum(r.get("group") == "sleeping" for r in lines)
+        for i, agent in enumerate(lines[top : top + room], start=y + 1):
+            if "label" in agent:
+                title = f"{agent['label']} {agent['count']}"
+                if agent["id"] == "sleeping" and shown < agent["count"]:
+                    title += "  alt+z all  alt+/ find"
+                s.addstr(i, x, fit(title, w), curses.A_BOLD | self.colour.get(agent["colourOf"], 0))
+                continue
+            cells = row_cells(agent, now, subagents[agent["sessionId"]])
+            colour = self.colour.get(agent.get("state"), 0)
+            attr = curses.A_REVERSE if agent["sessionId"] == self.selected else 0
+            if agent.get("state") == "waiting" or agent.get("unread"):  # the ones that need you stand out
+                s.addstr(i, x, format_row(cells, widths), attr | curses.A_BOLD | colour)
+                continue
+            s.addstr(i, x, format_row(cells, widths), attr or (dim if agent.get("group") == "sleeping" else 0))
             # The state cell in its colour, the way the web list draws a coloured dot.
-            s.addstr(
-                y + 1 + i, x, fit(row_cells(agent, now)[0], widths[0]), attr | self.colour.get(agent.get("state"), 0)
-            )
+            s.addstr(i, x, fit(cells[0], widths[0]), attr | colour)
 
     def _detail(self, y: int, x: int, h: int, w: int) -> None:
         """The selected agent's drawer."""
         if self.detail:
-            lines = detail_lines(self.detail, w)
+            detail = self.detail
+            if self.preview and not self.focus_detail:
+                if frame := self.preview.view():
+                    detail = {**detail, "screen": {"source": "tmux", "lines": frame.lines}}
+                else:
+                    self.preview, self._next_detail = None, 0  # it closed, so the daemon has to tell what is left
+            lines = detail_lines(detail, w)
         else:
             text = "alt + → asks for a folder and starts Claude there." if self.selected == NEW else "loading…"
             lines = [[{"t": text, **DIM}]]
@@ -709,7 +853,7 @@ class Top:
             for span in line:
                 text = span["t"][: x + w - col]
                 with contextlib.suppress(curses.error):  # wide characters can run off the end of the window
-                    self.screen.addstr(y + i, col, text, self._attr(span))
+                    self.screen.addstr(y + i, col, text, self._attr(span if self.focus_detail else faded(span)))
                 col += len(text)
 
     def _attr(self, span: dict) -> int:
@@ -774,10 +918,20 @@ class Top:
         return None if rest else "\x1b"
 
     def ask(
-        self, title: str, body: str, text: str, enter: str = "save", complete: Callable[[str], str] | None = None
+        self,
+        title: str,
+        body: str,
+        text: str,
+        enter: str = "save",
+        complete: Callable[[str], str] | None = None,
+        recent: Sequence[str] = (),
     ) -> str | None:
-        """A dialog with a text field. Enter returns the text, Esc returns None, Tab completes it if that is given."""
+        """A dialog with a text field. Enter returns the text, Esc returns None.
+
+        Tab completes it if that is given, and up and down go through the `recent` ones.
+        """
         keys = f"enter {enter}   esc cancel   ctrl-u clear" + ("   tab complete" if complete else "")
+        keys += "   ↑↓ recent" if recent else ""
         at = len(text)
         while True:
             self._popup(title, body, keys, (text, at))
@@ -788,6 +942,10 @@ class Top:
                 return None
             if key == "\t" and complete:
                 text = complete(text)
+                at = len(text)
+            if key in (curses.KEY_UP, curses.KEY_DOWN) and recent:
+                step = 1 if key == curses.KEY_DOWN else -1
+                text = recent[(recent.index(text) + step) % len(recent)] if text in recent else recent[0]
                 at = len(text)
             text, at = edit(text, at, key)
 
@@ -815,6 +973,7 @@ class Top:
         self.note = ""
         if key == CTRL_C:
             return False
+        self._read()
         if isinstance(key, bytes):
             return self._command(key)
         if self.focus_detail:
@@ -830,10 +989,21 @@ class Top:
             self.show_usage = not self.show_usage
         elif key == ALT_N:
             self._new_session()
+        elif key == ALT_A:
+            self._next_needing_you()
+        elif key == ALT_SLASH:
+            self._find()
+        elif key == ALT_Z:
+            self.sleeping_open = not self.sleeping_open
+        elif key == ALT_M:
+            self.muted = not self.muted
+            self.note = "muted. alt+m turns the bell back on." if self.muted else "the bell is on."
         elif key not in ALT_LETTERS:
             self._go(key)
         elif not agent:
             pass  # the rest needs somebody to do it to
+        elif key == ALT_E:
+            self.expanded ^= {agent.get("parentSessionId") or agent["sessionId"]}
         elif key == ALT_R:
             self._rename(agent)
         elif key == ALT_S:
@@ -860,6 +1030,88 @@ class Top:
         else:
             self.note = "renamed only here: claude is busy or has text in its prompt. rename again once it is idle."
 
+    def _open(self, session_id: str) -> None:
+        self.selected, self.detail, self.detail_scroll = session_id, None, 0
+        self.focus_detail, self.follow, self._next_detail = True, True, 0
+        self._open_chat()
+        self._read()
+
+    def _next_needing_you(self) -> None:
+        """Open the next agent that needs you, starting after the one you are on."""
+        ids = [a["sessionId"] for a in self.agents if a.get("group") == "needs_you" and not a.get("isSubagent")]
+        after = ids.index(self.selected) + 1 if self.selected in ids else 0
+        if others := [i for i in ids[after:] + ids[:after] if i != self.selected or not self.focus_detail]:
+            self._open(others[0])
+        else:
+            self.note = "nobody else needs you."
+
+    def _find(self) -> None:
+        """Search every session by name, dismissed ones included, and open the one picked."""
+        try:
+            sessions = self.daemon.get("/api/sessions")["sessions"]
+        except RuntimeError as error:
+            self.note = f"find: {error}"
+            return
+        text, at, picked = "", 0, 0
+        while True:
+            hits = matching(sessions, text)
+            picked = max(0, min(picked, len(hits) - 1))
+            self._found(text, at, hits, picked)
+            key = self._key()
+            if key in ("\x1b", CTRL_C, ALT_LEFT):
+                return
+            if key in ENTER:
+                if hits:
+                    self._detach()
+                    self._open(hits[picked]["sessionId"])
+                    return
+            elif key == curses.KEY_UP:
+                picked -= 1
+            elif key == curses.KEY_DOWN:
+                picked += 1
+            elif (edited := edit(text, at, key)) != (text, at):
+                picked = 0 if edited[0] != text else picked
+                text, at = edited
+
+    def _found(self, text: str, at: int, hits: list[dict], picked: int) -> None:
+        s = self.screen
+        if self._paint():
+            height, width = s.getmaxyx()
+            w, rows = min(100, width - 4), min(15, height - 8)
+            y, x = (height - rows - 6) // 2, (width - w) // 2
+            field, _, cursor_x = input_view(text, at, w - 4, 1)
+            self._box(y, x, rows + 6, w, f" find a session ({len(hits)}) ")
+            top = max(0, picked - rows + 1)
+            blank = [""] * (rows - len(hits[top : top + rows]))
+            names = [
+                fit(f"{h['account'] + ' · ' if h.get('account') else ''}{h['name']}", w - 43)
+                + f" {fit(h.get('repo') or '', 16)} {fit(h['state'], 9)} {fit(ago(h.get('lastEventAt')), 10)}"
+                for h in hits[top : top + rows]
+            ]
+            for i, line in enumerate([*field, "", *names, *blank, ""], start=1):
+                chosen = names and i == 3 + picked - top
+                s.addstr(y + i, x + 1, fit(" " + line, w - 2), curses.A_REVERSE if chosen else 0)
+            hint = "esc or alt+← close   enter open   ↑↓ pick"
+            s.addstr(y + rows + 4, x + 1, fit(" " + hint, w - 2), curses.A_BOLD | self.colour.get("frame", 0))
+            curses.curs_set(1)
+            s.move(y + 1, x + 2 + cursor_x)
+        s.refresh()
+
+    def _resume(self) -> None:
+        """Start the closed session you are reading again, where it was started."""
+        session_id, folder = self.detail["sessionId"], self.detail.get("resumeFolder") or ""
+        claude = shutil.which("claude")
+        if not claude:
+            self.note = "resume: there is no claude on the PATH."
+        elif session_id in running_sessions():
+            self.note = "resume: it is already running somewhere else."  # two would write over each other
+        elif not os.path.isdir(folder):
+            self.note = f"resume: its folder is gone: {folder}"
+        elif terminal := Terminal.start(folder, claude, resume=session_id):
+            self.terminal, self.follow = terminal, True
+        else:
+            self.note = "resume: tmux could not open a window."
+
     def _new_session(self) -> None:
         """Ask for a folder, start Claude there and open it."""
         claude = shutil.which("claude")
@@ -870,7 +1122,8 @@ class Top:
         nearby = self.current() or (self.agents[0] if self.agents else {})
         body, folder = "Claude starts in this folder.", nearby.get("cwd") or os.getcwd()
         while True:
-            folder = self.ask("new session", body, folder, "start", complete_folder)
+            recent = list(dict.fromkeys(a["cwd"] for a in self.agents if a.get("cwd")))
+            folder = self.ask("new session", body, folder, "start", complete_folder, recent)
             if folder is None:
                 return
             path = os.path.abspath(os.path.expanduser(folder.strip()))
@@ -902,10 +1155,13 @@ class Top:
             return
         if self.focus_detail:
             self._open_chat()
+            self._read()
 
     def _chat_key(self, key: int | str) -> None:
         """A keypress in a chat that can only be read."""
         match key:
+            case "\n" | "\r" | curses.KEY_ENTER if (self.detail or {}).get("closed"):
+                self._resume()
             case curses.KEY_UP:
                 self.detail_scroll, self.follow = max(0, self.detail_scroll - 1), False
             case curses.KEY_DOWN:
@@ -922,6 +1178,7 @@ class Top:
     def type(self, data: bytes) -> bool:
         """Bytes typed in a live chat. Claude gets them as they are, bar ours. False means quit."""
         self.note = ""
+        self._read()
         ours = OURS.search(data)
         data, rest = (data[: ours.start()], data[ours.end() :]) if ours else (data, b"")
         pages = re.fullmatch(rb"(?:\x1b\[[56]~)+", data)
@@ -981,10 +1238,15 @@ class Top:
         # Raw and untranslated, so ctrl-c and enter reach Claude as the bytes they are.
         curses.raw()
         curses.nonl()
+        restore_sizes()
+        if pane := os.environ.get("TMUX_PANE"):
+            self.window = WindowName(pane)
         try:
             self._loop()
         finally:
             self._detach()
+            if self.window:
+                self.window.restore()
 
     def _loop(self) -> None:
         wait = LIVE_S
@@ -1015,6 +1277,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     # Esc should close a pane now, not after curses' default one-second wait for an escape sequence.
     curses.set_escdelay(25)
+    # Closing its pane must still give the open session's window its size back.
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda *_: sys.exit())
     print(BRACKETED_PASTE.format("h"), end="", flush=True)
     try:
         curses.wrapper(lambda screen: Top(screen, Daemon(args.url)).run())

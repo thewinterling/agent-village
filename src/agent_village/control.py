@@ -24,6 +24,7 @@ import signal
 import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -89,6 +90,16 @@ def running_sessions(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, int]:
         for record in _session_records(config)
         if process_comm(record["pid"], config) in config.allowed_comms
     }
+
+
+def reported_status(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, tuple[str, datetime]]:
+    """What each running session says it is doing (`busy`, `waiting` or `idle`), and since when."""
+    out = {}
+    for record in _session_records(config):
+        status, since = record.get("status"), record.get("statusUpdatedAt")
+        if isinstance(status, str) and isinstance(since, int | float):
+            out[record["sessionId"]] = (status, datetime.fromtimestamp(since / 1000, tz=UTC))
+    return out
 
 
 def background_job(session_id: str, config: ControlConfig = DEFAULT_CONTROL) -> str | None:

@@ -310,14 +310,15 @@ function bubbleGlyph(agent: Agent): { text: string; colour: string } | null {
   switch (agent.state) {
     case "waiting":
       return agent.waitingInferred ? { text: "?", colour: "#ffd089" } : { text: "!", colour: "#ffb43d" };
-    case "blocked":
+    case "failed":
       return { text: "\u2715", colour: "#ff9aa2" };
     case "compacting":
       return { text: "z", colour: "#d2a8ff" };
     case "thinking":
       return { text: "\u2026", colour: "#b0b4ff" };
     case "done":
-      return agent.needsAttention ? { text: "\u2713", colour: "#87e6b0" } : null;
+    case "sleeping":
+      return agent.unread ? { text: "\u2713", colour: "#87e6b0" } : null;
     default:
       return null;
   }
@@ -413,7 +414,7 @@ function idlePose(avatar: Avatar, elapsed: number): void {
       armL.rotation.x = -0.35;
       armR.rotation.x = -0.35;
       break;
-    case "blocked":
+    case "failed":
       // Flat out, arms at the sides.
       avatar.body.rotation.x = 0.4;
       armL.rotation.x = 0.25;

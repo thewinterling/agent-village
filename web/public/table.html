@@ -30,7 +30,7 @@
       .working    { background: #1d3a5c; color: #8fc4ff; }
       .thinking   { background: #2a2d52; color: #b0b4ff; }
       .waiting    { background: #5c441d; color: #ffd089; }
-      .blocked    { background: #5c1d22; color: #ff9aa2; }
+      .failed     { background: #5c1d22; color: #ff9aa2; }
       .done       { background: #1d4a33; color: #87e6b0; }
       .compacting { background: #3a2c4f; color: #d2a8ff; }
       .sleeping { background: #2b3047; color: #7e86b5; }
@@ -67,20 +67,17 @@
       const empty = document.getElementById("empty");
       const status = document.getElementById("status");
 
-      const ORDER = ["waiting", "blocked", "working", "thinking", "compacting", "spawning", "done", "sleeping", "gone"];
       const dur = (s) =>
         s < 60 ? `${Math.round(s)}s` : s < 3600 ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 3600)}h`;
       const esc = (v) =>
         String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 
       function render(world) {
-        const agents = [...world.agents].sort(
-          (a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || b.stateAgeS - a.stateAgeS
-        );
+        const { agents, groups } = world;
         empty.style.display = agents.length ? "none" : "block";
 
-        counts.innerHTML = ORDER.filter((s) => world.counts?.[s])
-          .map((s) => `<span class="pill">${s} <b>${world.counts[s]}</b></span>`)
+        counts.innerHTML = groups.filter((g) => g.count)
+          .map((g) => `<span class="pill">${g.label} <b>${g.count}</b></span>`)
           .join("") + (world.stats
             ? `<span class="pill">today: <b>${world.stats.turns}</b> turns, ` +
               `<b>${world.stats.benchVisits}</b> bench visits, <b>${world.stats.failures}</b> failures</span>`
@@ -95,7 +92,7 @@
               <td><span class="state ${a.state}">${a.state}</span>${guess}</td>
               <td>${dur(a.stateAgeS)}</td>
               <td>${esc(a.source)}</td>
-              <td class="name ${a.needsAttention ? "attention" : ""}">${esc(a.name)}</td>
+              <td class="name ${a.unread ? "attention" : ""}">${esc(a.name)}</td>
               <td>${esc(a.repo ?? "")}${a.gitBranch ? " / " + esc(a.gitBranch) : ""}</td>
               <td>${esc(tool)}</td>
               <td class="detail">${esc(detail).slice(0, 160)}</td>

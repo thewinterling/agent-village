@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from agent_village.adapters import parse_spool_line
-from agent_village.models import AgentState, EventKind, Source, VillageEvent, World
+from agent_village.models import AgentState, EventKind, Group, Source, VillageEvent, World
 from agent_village.reducer import ReducerConfig, apply, tick
 from conftest import at, claude_line, cursor_line
 
@@ -63,11 +63,11 @@ class TestTurnLifecycle:
             claude_line("Stop", at(0)),
             claude_line("Notification", at(60), notification_type="idle_prompt"),
         )
-        assert only(world).needs_attention is True
+        assert only(world).unread is True
 
         world = play(claude_line("UserPromptSubmit", at(70), prompt="carry on"), world=world)
         agent = only(world)
-        assert agent.needs_attention is False
+        assert agent.unread is False
         assert agent.turns == 1
 
     def test_parallel_tools_keep_working_until_the_last_one_closes(self):
@@ -95,6 +95,14 @@ class TestWaiting:
         )
         assert only(world).state is AgentState.WORKING
 
+    def test_a_session_nobody_has_used_yet_has_nothing_to_read(self):
+        world = play(
+            claude_line("SessionStart", at(0), source="startup", pid=4242),
+            claude_line("Notification", at(60), notification_type="idle_prompt"),
+        )
+        assert only(world).unread is False
+        assert [group for _, group in world.listed()] == [Group.IDLE]
+
     def test_idle_prompt_goes_to_the_cafe_not_the_bench(self):
         """Deviation from plan 0077 section 3.1, documented in the reducer module docstring."""
         world = play(
@@ -103,30 +111,39 @@ class TestWaiting:
         )
         agent = only(world)
         assert agent.state is AgentState.DONE
-        assert agent.needs_attention is True
+        assert agent.unread is True
 
 
 class TestFailures:
-    def test_tool_failure_blocks_and_records_why(self):
+    def test_a_failed_tool_call_only_marks_the_history(self):
+        """Agents recover from these all the time, so it is no reason to call the agent failed."""
         world = play(
             claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"),
             claude_line("PostToolUseFailure", at(1), tool_name="Bash", tool_use_id="t1", error="exit 1"),
         )
         agent = only(world)
-        assert agent.state is AgentState.BLOCKED
-        assert agent.waiting_reason == "exit 1"
+        assert agent.state is AgentState.THINKING
         assert agent.recent_tools[-1].ok is False
 
-    def test_blocked_survives_until_something_else_happens(self):
-        """A failure must not be erased by the next tool starting - it decays on a timer instead."""
+    def test_the_next_tool_after_a_failed_one_is_ordinary_work(self):
         world = play(
             claude_line("PostToolUseFailure", at(0), tool_name="Bash", error="boom"),
             claude_line("PreToolUse", at(1), tool_name="Read", tool_use_id="t2"),
         )
         assert only(world).state is AgentState.WORKING
 
-    def test_stop_failure_blocks(self):
-        assert only(play(claude_line("StopFailure", at(0), reason="api error"))).state is AgentState.BLOCKED
+    def test_a_failed_turn_is_a_failure_and_says_why(self):
+        agent = only(play(claude_line("StopFailure", at(0), reason="api error")))
+        assert agent.state is AgentState.FAILED
+        assert agent.why() == "api error"
+        assert agent.unread is True
+
+    def test_the_late_idle_notification_does_not_hide_a_failure(self):
+        world = play(
+            claude_line("StopFailure", at(0), reason="api error"),
+            claude_line("Notification", at(60), notification_type="idle_prompt"),
+        )
+        assert only(world).state is AgentState.FAILED
 
 
 class TestIdentityAndIsolation:
@@ -323,24 +340,24 @@ class TestContextAccumulation:
 class TestTick:
     """Time-based transitions: how the village notices things that stopped happening."""
 
-    def test_a_dangling_tool_becomes_an_inferred_bench_visit(self):
+    def test_a_slow_claude_tool_is_work_not_a_guess_at_waiting(self):
+        """Claude reports its permission prompts, so a long build is just a long build."""
         world = play(claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
-        world = tick(world, at(200), ReducerConfig(dangling_tool_s=90))
-        agent = only(world)
-        assert agent.state is AgentState.WAITING
-        assert agent.waiting_inferred is True, "a guess must be visibly a guess"
-        assert agent.waiting_reason == "tool_dangling"
+        agent = only(tick(world, at(2000)))
+        assert agent.state is AgentState.WORKING
+        assert agent.waiting_inferred is False
 
     def test_a_short_tool_is_left_alone(self):
         world = play(claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
-        assert only(tick(world, at(10), ReducerConfig(dangling_tool_s=90))).state is AgentState.WORKING
+        assert only(tick(world, at(10))).state is AgentState.WORKING
 
-    def test_the_tool_finishing_clears_the_guess(self):
-        world = play(claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
-        world = tick(world, at(200), ReducerConfig(dangling_tool_s=90))
-        world = play(claude_line("PostToolUse", at(201), tool_name="Bash", tool_use_id="t1"), world=world)
+    def test_a_tool_finishing_clears_the_guess(self):
+        world = play(cursor_line("beforeSubmitPrompt", at(0), prompt="go"))
+        world = tick(world, at(200))
+        assert only(world).waiting_inferred is True, "a guess must be visibly a guess"
+        world = play(cursor_line("afterShellExecution", at(201), command="pytest"), world=world)
         agent = only(world)
-        assert agent.state is AgentState.THINKING
+        assert agent.state is AgentState.WORKING
         assert agent.waiting_inferred is False
 
     def test_cursor_silence_is_inferred_waiting(self):
@@ -357,9 +374,11 @@ class TestTick:
         world = tick(world, at(100), ReducerConfig(cursor_silence_waiting_s=45))
         assert only(world).state is AgentState.THINKING
 
-    def test_blocked_decays_so_the_infirmary_empties(self):
+    def test_a_failure_stays_until_you_have_read_it_then_turns_in_like_the_rest(self):
         world = play(claude_line("StopFailure", at(0), reason="boom"))
-        assert only(tick(world, at(300), ReducerConfig(blocked_decay_s=120))).state is AgentState.DONE
+        assert only(tick(world, at(7200))).state is AgentState.FAILED
+        read = world.with_agent(replace(only(world), unread=False))
+        assert only(tick(read, at(7200))).state is AgentState.SLEEPING
 
     def test_finished_agents_turn_in_for_the_night_rather_than_leaving(self):
         # They used to be retired outright, which threw away the morning's work at lunchtime.
@@ -373,7 +392,7 @@ class TestTick:
     def test_the_cafe_is_the_only_way_into_the_hotel(self):
         # Nothing checks in straight from the workshop or the bench. Turning in is something
         # you do after you have finished, not instead of finishing.
-        config = ReducerConfig(done_to_hotel_s=1, cursor_silence_waiting_s=1e9, dangling_tool_s=1e9)
+        config = ReducerConfig(done_to_hotel_s=1, cursor_silence_waiting_s=1e9)
         for line in (
             claude_line("UserPromptSubmit", at(0), prompt="go"),
             claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"),
@@ -390,10 +409,15 @@ class TestTick:
         woken = play(claude_line("UserPromptSubmit", at(7300), prompt="one more"), world=world)
         assert only(woken).state is AgentState.THINKING
 
-    def test_the_hotel_empties_after_a_day_so_it_holds_one_day_of_work(self):
+    def test_a_claude_session_stays_for_as_long_as_it_can_be_resumed_and_a_cursor_agent_for_a_day(self):
         config = ReducerConfig(done_to_hotel_s=3600, stale_to_gone_s=86400)
-        world = tick(play(claude_line("Stop", at(0))), at(7200), config)
-        assert only(tick(world, at(86400 + 60), config)).state is AgentState.GONE
+        for line, after_a_day in (
+            (claude_line("Stop", at(0)), AgentState.SLEEPING),
+            (cursor_line("stop", at(0), status="completed"), AgentState.GONE),
+        ):
+            world = tick(play(line), at(7200), config)
+            assert only(world).state is AgentState.SLEEPING
+            assert only(tick(world, at(86400 + 60), config)).state is after_a_day
 
     def test_tick_is_idempotent(self):
         world = play(claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
@@ -404,6 +428,116 @@ class TestTick:
     def test_tick_never_resurrects_the_departed(self):
         world = play(claude_line("SessionEnd", at(0)))
         assert only(tick(world, at(99999))).state is AgentState.GONE
+
+
+class TestClosing:
+    """Closing a session only puts it to sleep: it can be resumed."""
+
+    def test_a_closed_conversation_goes_to_sleep_and_counts_as_read(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), prompt="go"),
+            claude_line("Stop", at(1)),
+            claude_line("SessionEnd", at(2), reason="prompt_input_exit"),
+        )
+        agent = only(world)
+        assert (agent.state, agent.closed, agent.unread, agent.pid) == (AgentState.SLEEPING, True, False, None)
+
+    def test_one_that_is_still_open_never_falls_asleep(self):
+        """Among the closed ones you would not find it back."""
+        world = play(claude_line("UserPromptSubmit", at(0), prompt="go"), claude_line("Stop", at(1)))
+        for hours in (2, 72):
+            world = tick(world, at(hours * 3600))
+            assert only(world).state is AgentState.DONE
+
+    def test_resuming_it_wakes_it_up(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), prompt="go"),
+            claude_line("SessionEnd", at(1), reason="other"),
+            claude_line("SessionStart", at(2), source="resume", pid=77),
+        )
+        agent = only(world)
+        assert (agent.state, agent.closed, agent.last_prompt) == (AgentState.DONE, False, "go")
+
+
+class TestGroups:
+    """The order every view shows: what needs you first, and rows that do not jump about."""
+
+    def listed(self, world: World) -> list[tuple[str, str]]:
+        return [(a["sessionId"], a["group"]) for a in world.to_dict(at(9000))["agents"]]
+
+    def test_groups_run_from_what_needs_you_to_what_is_asleep(self):
+        world = tick(play(claude_line("SessionStart", at(0), session_id="old", source="resume")), at(8000))
+        world = play(
+            claude_line("SessionStart", at(8000), session_id="idle"),
+            claude_line("UserPromptSubmit", at(8001), session_id="busy", prompt="go"),
+            claude_line("Stop", at(8002), session_id="unread"),
+            claude_line("PermissionRequest", at(8003), session_id="asking", tool_name="Bash"),
+            world=world,
+        )
+        assert self.listed(world) == [
+            ("asking", "needs_you"),
+            ("unread", "needs_you"),
+            ("busy", "working"),
+            ("idle", "idle"),
+            ("old", "sleeping"),
+        ]
+
+    def test_a_row_keeps_its_place_while_its_agent_works(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), session_id="first", prompt="go"),
+            claude_line("UserPromptSubmit", at(1), session_id="second", prompt="go"),
+        )
+        before = self.listed(world)
+        world = play(claude_line("PreToolUse", at(2), session_id="first", tool_name="Bash"), world=world)
+        assert self.listed(world) == before
+
+    def test_the_last_active_session_comes_first(self):
+        world = play(
+            claude_line("SessionStart", at(0), session_id="morning", source="resume"),
+            claude_line("SessionStart", at(1), session_id="noon", source="resume"),
+            claude_line("SessionStart", at(2), session_id="morning", source="resume"),
+        )
+        assert [sid for sid, _ in self.listed(world)] == ["morning", "noon"]
+
+    def test_two_that_work_at_once_are_sorted_by_age_the_newest_first(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), session_id="one", prompt="go"),
+            claude_line("UserPromptSubmit", at(1), session_id="two", prompt="go"),
+            claude_line("PreToolUse", at(5), session_id="one", tool_name="Bash"),
+        )
+        assert [sid for sid, _ in self.listed(world)] == ["two", "one"]
+
+    def test_a_leftover_with_no_prompt_and_no_process_is_hidden(self):
+        world = play(
+            claude_line("SessionStart", at(0), session_id="leftover", pid=None),
+            claude_line("SessionStart", at(1), session_id="fresh"),
+            claude_line("UserPromptSubmit", at(2), session_id="old", pid=None, prompt="fix it"),
+        )
+        assert {sid for sid, _ in self.listed(world)} == {"fresh", "old"}
+
+    def test_an_unread_result_still_needs_you_after_it_falls_asleep(self):
+        world = tick(play(claude_line("Stop", at(0))), at(8000))
+        assert only(world).state is AgentState.SLEEPING
+        assert self.listed(world) == [("sess-claude", "needs_you")]
+
+    def test_a_question_from_a_folded_subagent_surfaces_on_its_parent(self):
+        world = play(
+            claude_line("UserPromptSubmit", at(0), session_id="other", prompt="go"),
+            claude_line("UserPromptSubmit", at(1), prompt="explore"),
+            claude_line("PermissionRequest", at(2), agent_id="ag1", agent_type="explore", tool_name="Bash"),
+        )
+        assert self.listed(world) == [
+            ("sess-claude", "needs_you"),
+            ("sess-claude:ag1", "needs_you"),
+            ("other", "working"),
+        ]
+
+    def test_the_reason_keeps_naming_the_command_when_claude_asks_again(self):
+        world = play(
+            claude_line("PermissionRequest", at(0), tool_name="Bash", tool_input={"command": "make clean"}),
+            claude_line("Notification", at(6), notification_type="permission_prompt", message="Claude needs you"),
+        )
+        assert only(world).why() == "Permission to run Bash: make clean"
 
 
 class TestSerialisation:

@@ -41,9 +41,16 @@ CREATE TABLE IF NOT EXISTS transitions (
     from_state  TEXT,
     to_state    TEXT NOT NULL,
     name        TEXT,
-    repo        TEXT
+    repo        TEXT,
+    reason      TEXT
 );
 CREATE INDEX IF NOT EXISTS transitions_ts ON transitions(ts);
+
+CREATE TABLE IF NOT EXISTS unread (
+    session_id  TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    reason      TEXT
+);
 """
 
 
@@ -73,6 +80,8 @@ class HistoryStore:
         for column in ("tokens_in", "tokens_out"):
             if column not in have:
                 cur.execute(f"ALTER TABLE events ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+        if "reason" not in {row["name"] for row in cur.execute("PRAGMA table_info(transitions)")}:
+            cur.execute("ALTER TABLE transitions ADD COLUMN reason TEXT")
 
     def close(self) -> None:
         self._conn.close()
@@ -110,7 +119,7 @@ class HistoryStore:
     def record_transition(self, agent: Agent, previous: AgentState | None) -> None:
         with closing(self._conn.cursor()) as cur:
             cur.execute(
-                "INSERT INTO transitions (ts, session_id, from_state, to_state, name, repo) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO transitions (ts, session_id, from_state, to_state, name, repo, reason) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (
                     agent.state_since.isoformat(),
                     agent.session_id,
@@ -118,19 +127,47 @@ class HistoryStore:
                     str(agent.state),
                     agent.display_name(),
                     agent.repo,
+                    (agent.waiting_reason or "ended") if agent.state is AgentState.GONE else None,
                 ),
             )
         self._conn.commit()
 
     def departed(self) -> set[str]:
-        """Sessions that were dismissed or ended, and have done nothing since."""
-        rows = self._conn.execute("SELECT session_id, to_state, MAX(id) FROM transitions GROUP BY session_id")
-        return {row["session_id"] for row in rows if row["to_state"] == AgentState.GONE}
+        """Sessions that were dismissed or ended, and have done nothing since.
+
+        Rows without a reason are from before closed sessions were kept, when closing one looked the
+        same as dismissing it. Those come back.
+        """
+        rows = self._conn.execute("SELECT session_id, to_state, reason, MAX(id) FROM transitions GROUP BY session_id")
+        return {row["session_id"] for row in rows if row["to_state"] == AgentState.GONE and row["reason"]}
 
     def recent_transitions(self, limit: int = 500) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:
             cur.execute("SELECT * FROM transitions ORDER BY id DESC LIMIT ?", (limit,))
-            return [dict(row) for row in cur.fetchall()]
+            rows = [dict(row) for row in cur.fetchall()]
+        # Rows from before the state was renamed.
+        for row in rows:
+            for side in ("from_state", "to_state"):
+                if row[side] == "blocked":
+                    row[side] = str(AgentState.FAILED)
+        return rows
+
+    def unread(self) -> dict[str, tuple[AgentState, str | None]]:
+        """Every session with an unread result: how its turn ended, and why if it failed."""
+        rows = self._conn.execute("SELECT session_id, state, reason FROM unread")
+        return {row["session_id"]: (AgentState(row["state"]), row["reason"]) for row in rows}
+
+    def set_unread(self, session_id: str, result: tuple[AgentState, str | None] | None) -> None:
+        """Remember an unread result, or forget it when `result` is None."""
+        if result is None:
+            self._conn.execute("DELETE FROM unread WHERE session_id = ?", (session_id,))
+        else:
+            state, reason = result
+            self._conn.execute(
+                "INSERT OR REPLACE INTO unread (session_id, state, reason) VALUES (?, ?, ?)",
+                (session_id, str(state), reason),
+            )
+        self._conn.commit()
 
     def session_timeline(self, session_id: str, limit: int = 300) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:
@@ -211,7 +248,11 @@ class HistoryStore:
                 (start.isoformat(),),
             )
             counts = {row["kind"]: row["n"] for row in cur.fetchall()}
-            cur.execute("SELECT COUNT(DISTINCT session_id) AS n FROM events WHERE ts >= ?", (start.isoformat(),))
+            # Left to itself SQLite reads the whole log through the session index, on every frame.
+            cur.execute(
+                "SELECT COUNT(DISTINCT session_id) AS n FROM events INDEXED BY events_ts WHERE ts >= ?",
+                (start.isoformat(),),
+            )
             sessions = cur.fetchone()["n"]
         return {
             "sessions": sessions,
@@ -219,5 +260,5 @@ class HistoryStore:
             "prompts": counts.get("prompt_submit", 0),
             "turns": counts.get("turn_end", 0),
             "benchVisits": counts.get("needs_input", 0),
-            "failures": counts.get("tool_fail", 0) + counts.get("turn_fail", 0),
+            "failures": counts.get("turn_fail", 0),
         }

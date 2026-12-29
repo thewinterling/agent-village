@@ -1,0 +1,11 @@
+{
+  "spawning": "#c3cad8",
+  "thinking": "#b0b4ff",
+  "working": "#8fc4ff",
+  "waiting": "#ffd089",
+  "failed": "#ff9aa2",
+  "compacting": "#d2a8ff",
+  "done": "#87e6b0",
+  "sleeping": "#7e86b5",
+  "gone": "#6a7183"
+}

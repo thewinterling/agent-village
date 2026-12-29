@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from agent_village.control import ControlConfig
-from agent_village.terminal import Terminal
+from agent_village.terminal import Terminal, WindowName, restore_sizes
 
 PID = 4242
 
@@ -142,6 +142,60 @@ class TestAttachingToABackgroundSession:
         assert tmux.calls == []
 
 
+class TestTheSizeOfAWindow:
+    """Claude is given the size it is shown at, and its window gets its own back."""
+
+    def fitted(self, proc, status: str = "1 0 185x49") -> tuple[Terminal, FakeTmux]:
+        tmux = FakeTmux(status=status, text="")
+        t = terminal(proc, tmux)
+        t.fit(123, 45)
+        return t, tmux
+
+    def changed(self, tmux: FakeTmux) -> list[list[str]]:
+        return [call for call in tmux.calls if call[0] == "resize-window"]
+
+    def test_it_is_resized_while_open_and_put_back_after(self, proc):
+        t, tmux = self.fitted(proc)
+        t.close()
+        assert [call[-3:] for call in self.changed(tmux)] == [["123", "-y", "45"], ["185", "-y", "49"]]
+        assert ["set-option", "-wu", "-t", "%3", "window-size"] in tmux.calls, "or it would stay pinned"
+
+    @pytest.mark.parametrize("status", ["2 0 185x49", "1 1 185x49"], ids=["other panes", "you look at it"])
+    def test_a_window_with_other_panes_or_in_view_is_left_alone(self, proc, status):
+        assert self.changed(self.fitted(proc, status)[1]) == []
+
+    def test_going_to_the_window_yourself_puts_it_back(self, proc):
+        t, tmux = self.fitted(proc)
+        tmux.status, t._next_fit = "1 1 123x45", 0
+        t.fit(123, 45)
+        assert self.changed(tmux)[-1][-3:] == ["185", "-y", "49"]
+
+    def test_the_next_start_puts_back_what_a_crash_left(self):
+        tmux = FakeTmux(status="@1 ", text="@2 185x49\n")
+        restore_sizes(run=tmux)
+        assert self.changed(tmux) == [["resize-window", "-t", "@2", "-x", "185", "-y", "49"]]
+
+
+class TestTheNameOfItsOwnWindow:
+    def names(self, before: str) -> tuple[WindowName, FakeTmux]:
+        tmux = FakeTmux(status=before, text="")
+        return WindowName("%1", run=tmux), tmux
+
+    def test_it_counts_who_needs_you_and_is_only_set_when_that_changes(self):
+        name, tmux = self.names("1 zsh")
+        for count in (0, 2, 2):
+            name.show(count)
+        assert [call[-1] for call in tmux.calls[1:]] == ["agent-top", "agent-top (2)"]
+
+    def test_a_name_you_gave_comes_back_and_an_automatic_one_is_automatic_again(self):
+        name, tmux = self.names("0 my agents")
+        name.restore()
+        assert tmux.calls[-1] == ["rename-window", "-t", "%1", "my agents"]
+        name, tmux = self.names("1 zsh")
+        name.restore()
+        assert tmux.calls[-1] == ["set-option", "-wu", "-t", "%1", "automatic-rename"]
+
+
 class TestStartingASession:
     def start(self, *answers: tuple[int, str]) -> tuple[Terminal | None, list[list[str]]]:
         calls, left = [], list(answers)
@@ -159,6 +213,16 @@ class TestStartingASession:
         assert calls[0][:3] == ["tmux", "new-window", "-d"], "in the background: agent-top shows it"
         assert calls[0][calls[0].index("-c") + 1] == "/work/my repo"
         assert calls[0][-1] == "/bin/claude"
+
+    def test_an_old_session_is_resumed_by_its_id(self):
+        calls = []
+
+        def run(argv, **_):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "%9 555\n", "")
+
+        Terminal.start("/work", "/bin/claude", resume="abc", run=run)
+        assert calls[0][-3:] == ["/bin/claude", "--resume", "abc"]
 
     def test_without_a_tmux_running_it_gets_a_session(self):
         started, calls = self.start((1, ""), (0, "%0 555\n"))

@@ -8,6 +8,7 @@ process here, never taken from the daemon, so a daemon on another host cannot po
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -53,6 +54,9 @@ class Terminal:
         self._copy_mode = False
         #: Whether the pane was opened only to look through, as for a background session.
         self._ours = False
+        #: The size its window had before `fit` changed it.
+        self._was: str | None = None
+        self._next_fit = 0.0
 
     @classmethod
     def open(cls, pid: int, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run):
@@ -64,14 +68,21 @@ class Terminal:
 
     @classmethod
     def start(
-        cls, folder: str, claude: str, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run
+        cls,
+        folder: str,
+        claude: str,
+        config: ControlConfig = DEFAULT_CONTROL,
+        *,
+        resume: str | None = None,
+        run: Callable = subprocess.run,
     ):
-        """A new Claude session in a tmux window of its own, or None when tmux will not have it.
+        """Claude in a tmux window of its own, or None when tmux will not have it. A new session, or `resume` an old one.
 
         The window opens in the background and closes when Claude exits. `claude` is started without
         a shell in between, so the pane's process is the session's own.
         """
-        where = ("-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", folder, claude)
+        what = (claude, "--resume", resume) if resume else (claude,)
+        where = ("-d", "-P", "-F", "#{pane_id} #{pane_pid}", "-c", folder, *what)
         # A window needs a running tmux to go into. Without one, the session brings its own.
         for command in ("new-window", "new-session"):
             if out := _tmux(run, config, command, *where):
@@ -107,6 +118,35 @@ class Terminal:
         """Let go of the terminal. Only what `attach` opened is closed, and the session behind it runs on."""
         if self._ours:
             self._tmux("kill-pane", "-t", self.pane)
+        elif self._was:
+            _restore_size(self._run, self.config, self.pane, self._was)
+            self._was = None
+
+    def fit(self, width: int, height: int) -> None:
+        """Give Claude the size it is shown at, so its lines are not wrapped a second time.
+
+        Only while nobody looks at its window, and only when it has the window to itself. Looked at
+        once a second, so going there yourself gives it its own size back.
+        """
+        if time.monotonic() < self._next_fit:
+            return
+        self._next_fit = time.monotonic() + 1.0
+        out = self._tmux(
+            *("display-message", "-p", "-t", self.pane),
+            "#{window_panes} #{window_active_clients} #{window_width}x#{window_height}",
+        )
+        if not out:
+            return
+        panes, watching, size = out.split()
+        if panes != "1" or watching != "0":
+            if self._was:
+                _restore_size(self._run, self.config, self.pane, self._was)
+                self._was = None
+        elif size != f"{width}x{height}":
+            if not self._was:
+                self._was = size
+                self._tmux("set-option", "-w", "-t", self.pane, _SIZE_BEFORE, size)
+            self._tmux("resize-window", "-t", self.pane, "-x", str(width), "-y", str(height))
 
     def view(self, history: bool = False) -> Frame | None:
         """What the pane shows now, with its scrollback if asked. None once it has closed."""
@@ -160,3 +200,49 @@ def _tmux(run: Callable, config: ControlConfig, *args: str) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return done.stdout if done.returncode == 0 else None
+
+
+#: Set on a window while its size is not its own, so the next start can put it back after a crash.
+_SIZE_BEFORE = "@agent-top-size-before"
+
+
+def _restore_size(run: Callable, config: ControlConfig, target: str, size: str) -> None:
+    width, height = size.split("x")
+    _tmux(run, config, "resize-window", "-t", target, "-x", width, "-y", height)
+    # Resizing pins the size, and unpinning lets it follow your terminal again.
+    _tmux(run, config, "set-option", "-wu", "-t", target, "window-size")
+    _tmux(run, config, "set-option", "-wu", "-t", target, _SIZE_BEFORE)
+
+
+def restore_sizes(config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run) -> None:
+    """Give every window back the size an agent-top that was killed left it without."""
+    windows = _tmux(run, config, "list-windows", "-a", "-F", f"#{{window_id}} #{{{_SIZE_BEFORE}}}")
+    for line in (windows or "").splitlines():
+        window, _, size = line.partition(" ")
+        if size:
+            _restore_size(run, config, window, size)
+
+
+class WindowName:
+    """The name of the tmux window agent-top runs in, which says how many agents need you."""
+
+    def __init__(self, pane: str, config: ControlConfig = DEFAULT_CONTROL, *, run: Callable = subprocess.run) -> None:
+        self.pane, self.config, self._run = pane, config, run
+        before = _tmux(run, config, "display-message", "-p", "-t", pane, "#{automatic-rename} #{window_name}")
+        self._automatic, _, self._before = (before or "1 ").rstrip("\n").partition(" ")
+        self._shown: str | None = None
+
+    def show(self, needing_you: int) -> None:
+        name = f"agent-top ({needing_you})" if needing_you else "agent-top"
+        if name != self._shown:
+            self._shown = name
+            self._rename(name)
+
+    def restore(self) -> None:
+        if self._automatic == "1":
+            _tmux(self._run, self.config, "set-option", "-wu", "-t", self.pane, "automatic-rename")
+        else:
+            self._rename(self._before)
+
+    def _rename(self, name: str) -> None:
+        _tmux(self._run, self.config, "rename-window", "-t", self.pane, name)

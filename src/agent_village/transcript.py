@@ -10,6 +10,7 @@ place an avatar. They must never fight the hook stream for control of the state 
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
 import os
@@ -22,6 +23,7 @@ from typing import Any
 
 from .control import CAPTURE_LINES
 from .models import MAX_CUSTOM_TITLE, EventKind, Source, VillageEvent, clip
+from .reducer import MOVED
 from .screen import Line
 
 CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
@@ -139,7 +141,10 @@ def _said_or_done(rec: dict) -> Iterator[str]:
 
 
 def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime) -> Iterator[VillageEvent]:
-    """The record types hooks cannot supply: `ai-title`, `custom-title`, `pr-link`, `continued-in`, usage, plans."""
+    """The record types hooks cannot supply.
+
+    `ai-title`, `custom-title`, `session-owner`, `pr-link`, `continued-in`, usage and plans.
+    """
     cwd: str | None = None
     branch: str | None = None
     model: str | None = None
@@ -179,7 +184,7 @@ def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime
         match rec.get("type"):
             case "continued-in":
                 # Moved to the background, which gives it a new id. This one would be a second copy.
-                moved = VillageEvent(kind=EventKind.SESSION_END, reason="continued in another session", **base)
+                moved = VillageEvent(kind=EventKind.SESSION_END, reason=MOVED, **base)
             case "ai-title":
                 title = rec.get("aiTitle")
                 if title:
@@ -188,6 +193,10 @@ def _enrichment_events(lines: Iterable[str], session_id: str, fallback: datetime
                 # Set by `/rename` in Claude Code. The same thing as a rename from the UI.
                 name = " ".join(str(rec.get("customTitle") or "").split())
                 yield VillageEvent(kind=EventKind.RENAME, text=clip(name, MAX_CUSTOM_TITLE), **base)
+            case "session-owner":
+                # Written again after a `/login`, so the last one is who pays for the session now.
+                if owner := rec.get("organizationUuid"):
+                    yield VillageEvent(kind=EventKind.OWNER, text=str(owner), **base)
             case "pr-link":
                 url = rec.get("prUrl")
                 if url:
@@ -232,7 +241,9 @@ class TranscriptSummary:
 
 
 def summarise_claude(path: Path) -> TranscriptSummary | None:
+    # Claude Code also writes to old transcripts by itself, so the file's date is only the fallback.
     mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+    said_ts = None
     cwd = branch = model = title = last_prompt = last_assistant = None
     session_id = path.stem
     try:
@@ -249,6 +260,8 @@ def summarise_claude(path: Path) -> TranscriptSummary | None:
                 continue
             cwd = rec.get("cwd") or cwd
             branch = rec.get("gitBranch") or branch
+            if rec.get("type") in ("user", "assistant"):
+                said_ts = _ts(rec.get("timestamp"), mtime)
             session_id = rec.get("sessionId") or session_id
             match rec.get("type"):
                 case "ai-title":
@@ -272,7 +285,7 @@ def summarise_claude(path: Path) -> TranscriptSummary | None:
         title=clip(title, 80),
         last_prompt=clip(last_prompt, 500),
         last_assistant=clip(last_assistant, 500),
-        last_ts=mtime,
+        last_ts=said_ts or mtime,
     )
 
 
@@ -414,6 +427,27 @@ def session_screen(session_id: str, source: Source) -> list[Line]:
     except OSError:
         return []
     return chat.lines()[-CAPTURE_LINES:]
+
+
+def original_folder(path: Path) -> str | None:
+    """Where the session was started. `claude --resume` only finds it from there."""
+    return _first(path, "cwd")
+
+
+def is_automated(path: Path) -> bool:
+    """Whether a program ran it, as with `claude -p`, so there is nobody to go back to it."""
+    return (_first(path, "entrypoint") or "").startswith("sdk")
+
+
+def _first(path: Path, field: str) -> str | None:
+    """The first value of a field in a transcript, whichever record has it."""
+    with contextlib.suppress(OSError), path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            with contextlib.suppress(json.JSONDecodeError):
+                rec = json.loads(line)
+                if isinstance(rec, dict) and isinstance(rec.get(field), str):
+                    return rec[field]
+    return None
 
 
 def transcript_for(session_id: str, source: Source) -> Path | None:

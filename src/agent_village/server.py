@@ -98,9 +98,13 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
     async def world() -> JSONResponse:
         return JSONResponse(village.snapshot())
 
+    @app.get("/api/sessions")
+    async def sessions() -> JSONResponse:
+        return JSONResponse({"sessions": village.sessions()})
+
     @app.get("/api/agents/{session_id}")
-    async def agent_detail(session_id: str) -> JSONResponse:
-        data = village.detail(session_id)
+    async def agent_detail(session_id: str, screen: bool = True) -> JSONResponse:
+        data = village.detail(session_id, screen)
         if data is None:
             return JSONResponse({"error": "no such agent"}, status_code=404)
         return JSONResponse(data)
@@ -153,6 +157,16 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
             return JSONResponse({"error": refused.reason}, status_code=refused.status)
         await hub.broadcast({"type": "world", **village.snapshot()})
         return JSONResponse({"ok": True, "dismissed": session_id})
+
+    @app.post("/api/agents/{session_id}/read")
+    async def read_agent(session_id: str, request: Request) -> JSONResponse:
+        try:
+            guard(request)
+            village.mark_read(session_id)
+        except Refused as refused:
+            return JSONResponse({"error": refused.reason}, status_code=refused.status)
+        await hub.broadcast({"type": "world", **village.snapshot()})
+        return JSONResponse({"ok": True, "read": session_id})
 
     @app.post("/api/agents/{session_id}/rename")
     async def rename_agent(session_id: str, request: Request) -> JSONResponse:

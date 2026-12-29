@@ -217,7 +217,13 @@ def _from_claude(event: str, p: dict[str, Any], ts: datetime, pid: int | None) -
         case "Stop":
             return [VillageEvent(kind=EventKind.TURN_END, text=clip(p.get("last_assistant_message")), **base)]
         case "StopFailure":
-            return [VillageEvent(kind=EventKind.TURN_FAIL, reason=clip(p.get("reason"), 300), **base)]
+            return [
+                VillageEvent(
+                    kind=EventKind.TURN_FAIL,
+                    reason=clip(p.get("error_details") or p.get("error") or p.get("reason"), 300),
+                    **base,
+                )
+            ]
         case "SubagentStart":
             return [VillageEvent(kind=EventKind.SUBAGENT_START, text=clip(p.get("prompt") or p.get("task")), **base)]
         case "SubagentStop":

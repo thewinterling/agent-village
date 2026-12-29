@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from .models import AgentState, Source, World
+from .models import Agent, AgentState, Source, World
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +30,10 @@ DEFAULT_REAPER = ReaperConfig()
 _SETTLED = frozenset({AgentState.GONE, AgentState.SLEEPING})
 
 
+def process_gone(agent: Agent, config: ReaperConfig = DEFAULT_REAPER) -> bool:
+    return bool(agent.pid) and not (config.proc_root / str(agent.pid)).exists()
+
+
 def dead_sessions(world: World, config: ReaperConfig = DEFAULT_REAPER) -> list[str]:
     """Session ids whose owning process is gone."""
     dead = []
@@ -40,6 +44,6 @@ def dead_sessions(world: World, config: ReaperConfig = DEFAULT_REAPER) -> list[s
             continue
         if agent.is_subagent:
             continue  # a subagent shares its parent's pid; its own stop event retires it
-        if not (config.proc_root / str(agent.pid)).exists():
+        if process_gone(agent, config):
             dead.append(agent.session_id)
     return dead

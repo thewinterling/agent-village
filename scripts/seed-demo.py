@@ -90,7 +90,7 @@ def seed() -> None:
     )
 
     # Infirmary.
-    claude("demo-blocked", "PostToolUseFailure", tool_name="Bash", error="pytest exited 1: 3 failed, 211 passed")
+    claude("demo-failed", "StopFailure", error="API error: overloaded")
 
     # Library.
     claude("demo-compact", "PreCompact", trigger="auto")

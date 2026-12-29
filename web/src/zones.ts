@@ -4,7 +4,7 @@
  * Kept free of three.js so the placement rules - the part that is actually easy to get wrong -
  * can be unit tested without a renderer.
  *
- * Layout rule from plan 0077: the park (waiting) and the infirmary (blocked) sit front and
+ * Layout rule from plan 0077: the park (waiting) and the infirmary (failed) sit front and
  * centre in the default camera frame. Noticing those two states without hunting is the entire
  * point of the thing.
  *
@@ -13,6 +13,7 @@
  * swallowed the whole eastern half of it, so an avatar crossing the village disappeared.
  */
 
+import stateColours from "../../src/agent_village/state_colours.json";
 import type { Agent, AgentState } from "./types";
 
 export type ZoneId = "workshop" | "park" | "cafe" | "infirmary" | "library" | "hotel" | "door";
@@ -89,7 +90,7 @@ export const ZONES: Record<ZoneId, Zone> = {
     half: { x: 11.4, z: 9 },
     colour: 0x8a7050,
     arrangement: "table",
-    info: "Finished its turn and idle. Sessions are retired from here after an hour of silence.",
+    info: "Finished its turn and idle. A Claude session stays here until you close it.",
   },
   infirmary: {
     id: "infirmary",
@@ -100,8 +101,8 @@ export const ZONES: Record<ZoneId, Zone> = {
     arrangement: "grid",
     backWall: 3.0,
     info:
-      "A tool call or a turn failed. Usually momentary - the agent recovers by itself, and " +
-      "the state clears after 2 minutes so one failed grep does not leave a red avatar here.",
+      "The turn ended in an error and the agent has stopped. It stays here until you have " +
+      "read it. A single failed tool call does not count: agents recover from those.",
   },
   library: {
     id: "library",
@@ -124,8 +125,7 @@ export const ZONES: Record<ZoneId, Zone> = {
     arrangement: "beds",
     backWall: 3.0,
     info:
-      "Turned in. Finished over an hour ago, so it is out of the cafe but still on the map - " +
-      "this is the day's work, in one place. Prompt it and it gets up; after a day it leaves.",
+      "Turned in. The session is closed and can be resumed. Only the newest that fit the beds are here.",
   },
   door: {
     id: "door",
@@ -143,7 +143,7 @@ const STATE_ZONE: Record<AgentState, ZoneId> = {
   thinking: "workshop",
   working: "workshop",
   waiting: "park",
-  blocked: "infirmary",
+  failed: "infirmary",
   compacting: "library",
   done: "cafe",
   sleeping: "hotel",
@@ -382,6 +382,15 @@ export function toScreen(p: Vec2): Vec2 {
   return { x: (p.x - p.z) * Math.SQRT1_2, z: (p.x + p.z) / Math.sqrt(6) };
 }
 
+/**
+ * The agents the village has room for. Closed sessions stay for weeks, so the hotel only takes the
+ * newest ones that fit its beds. The daemon sends those first.
+ */
+export function housed(agents: Agent[]): Agent[] {
+  let beds = HOTEL_BEDS;
+  return agents.filter((a) => a.state !== "sleeping" || beds-- > 0);
+}
+
 /** Which seat an agent has taken, remembered between snapshots by the caller. */
 export interface Seat {
   zone: ZoneId;
@@ -488,15 +497,6 @@ function stableSort(agents: Agent[]): Agent[] {
 }
 
 /** Colour per state, shared by the avatar tint, the HUD pills and the table. */
-export const STATE_COLOUR: Record<AgentState, number> = {
-  spawning: 0xc3cad8,
-  thinking: 0xb0b4ff,
-  working: 0x8fc4ff,
-  waiting: 0xffd089,
-  blocked: 0xff9aa2,
-  compacting: 0xd2a8ff,
-  done: 0x87e6b0,
-  // Deliberately the dimmest of the live states. Nothing here wants your attention.
-  sleeping: 0x7e86b5,
-  gone: 0x6a7183,
-};
+export const STATE_COLOUR = Object.fromEntries(
+  Object.entries(stateColours).map(([state, colour]) => [state, parseInt(colour.slice(1), 16)]),
+) as Record<AgentState, number>;

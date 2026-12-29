@@ -5,6 +5,7 @@ from __future__ import annotations
 import curses
 import io
 import json
+from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -17,12 +18,15 @@ from agent_village.top import (
     chart,
     column_widths,
     detail_lines,
+    dur,
+    faded,
     fit,
     format_row,
-    order,
+    matching,
     row_cells,
     stats_line,
     usage_caption,
+    visible_rows,
     wrap,
     xterm256,
 )
@@ -32,40 +36,43 @@ def agent(sid: str, state: str, age: float = 1, **extra) -> dict:
     return {"sessionId": sid, "state": state, "stateAgeS": age, "name": sid, **extra}
 
 
-class TestOrder:
-    def ids(self, *agents: dict) -> list[str]:
-        return [a["sessionId"] for a in order([{"pid": 1, **a} for a in agents])]
+def group(gid: str, count: int) -> dict:
+    return {"id": gid, "label": gid.title(), "colourOf": "done", "count": count}
 
-    def test_the_last_active_session_comes_first(self):
-        assert self.ids(
-            agent("morning", "sleeping", lastEventAt="2026-10-19T08:00:00+00:00"),
-            agent("just now", "done", lastEventAt="2026-10-19T12:00:00+00:00"),
-            agent("noon", "done", lastEventAt="2026-10-19T11:00:00+00:00"),
-        ) == ["just now", "noon", "morning"]
 
-    def test_one_in_the_middle_of_a_turn_is_active_now(self):
-        """Even when it has been quiet for a while: it may be waiting for you, or for a long command."""
-        assert self.ids(
-            agent("finished", "done", lastEventAt="2026-10-19T12:00:00+00:00"),
-            agent("asking", "waiting", lastEventAt="2026-10-19T11:00:00+00:00"),
-        ) == ["asking", "finished"]
+class TestVisibleRows:
+    """The daemon's groups and order, with the quiet parts folded away. Same as the web list."""
 
-    def test_two_that_work_at_once_do_not_keep_swapping_places(self):
-        one, two = agent("one", "working", spawnedAt="1"), agent("two", "thinking", spawnedAt="2")
-        one["lastEventAt"], two["lastEventAt"] = "2026-10-19T12:00:01+00:00", "2026-10-19T12:00:02+00:00"
-        before = self.ids(one, two)
-        one["lastEventAt"] = "2026-10-19T12:00:03+00:00"
-        assert self.ids(one, two) == before == ["two", "one"]
+    AGENTS = (
+        agent("asks", "waiting", group="needs_you"),
+        agent("busy", "working", group="working"),
+        agent("helper", "working", group="working", parentSessionId="busy"),
+        agent("old", "sleeping", group="sleeping"),
+    )
+    GROUPS = (group("needs_you", 1), group("working", 1), group("idle", 0), group("sleeping", 1))
 
-    def test_a_leftover_with_no_prompt_and_no_process_is_hidden(self):
-        leftover = agent("x", "done", spawnedAt="1")
-        fresh = agent("y", "done", spawnedAt="2", pid=7)
-        old = agent("z", "done", spawnedAt="1", lastPrompt="fix it")
-        assert order([leftover, fresh, old]) == [fresh, old]
+    def shown(self, **folding) -> list[str]:
+        return [r.get("label") or r["sessionId"] for r in visible_rows(self.AGENTS, self.GROUPS, **folding)]
 
-    def test_dismissed_and_ended_sessions_are_left_out_at_once(self):
+    def test_subagents_and_sleeping_agents_are_folded_and_empty_groups_left_out(self):
+        assert self.shown() == ["Needs_You", "asks", "Working", "busy", "Sleeping"]
+
+    def test_unfolded_a_subagent_follows_its_parent(self):
+        rows = self.shown(expanded={"busy"}, sleeping_open=True)
+        assert rows == ["Needs_You", "asks", "Working", "busy", "helper", "Sleeping", "old"]
+
+    def test_the_selected_agent_stays_on_screen_in_a_folded_group(self):
+        assert self.shown(selected="old")[-1] == "old"
+
+    def test_the_newest_sleeping_agents_fill_the_room_that_is_left(self):
+        agents = [agent(f"s{i}", "sleeping", group="sleeping") for i in range(5)]
+        rows = visible_rows(agents, [group("sleeping", 5)], room=2)
+        assert [r["sessionId"] for r in rows[1:]] == ["s0", "s1"]
+
+    def test_dismissed_sessions_are_left_out_at_once(self):
         """The daemon keeps them a little longer, so the village can show them walk out."""
-        assert self.ids(agent("a", "gone", sessionId="a"), agent("b", "done", sessionId="b")) == ["b"]
+        rows = visible_rows([agent("a", "gone", group="sleeping"), agent("b", "done")], [], sleeping_open=True)
+        assert [r["sessionId"] for r in rows] == ["b"]
 
 
 class TestRows:
@@ -112,6 +119,22 @@ class TestRows:
             "1.5M",
             "10s ago",
         ]
+
+    def test_the_account_goes_in_front_of_the_name(self):
+        assert row_cells(agent("a", "done", account="work", name="Fix CI", unread=True))[3] == "● work · Fix CI"
+
+
+def test_a_session_from_long_ago_is_counted_in_days():
+    assert [dur(s) for s in (59, 3 * 3600, 12.5 * 86400)] == ["59s", "3h00m", "12d12h"]
+
+
+def test_search_needs_every_word_in_the_name_the_repo_or_the_account():
+    sessions = [
+        {"name": "Fix the login page", "repo": "shop", "account": "work"},
+        {"name": "Fix CI", "repo": "village", "account": None},
+    ]
+    assert [s["name"] for s in matching(sessions, "FIX shop")] == ["Fix the login page"]
+    assert len(matching(sessions, "")) == 2
 
 
 class TestUsage:
@@ -166,6 +189,13 @@ class TestDetail:
     def test_without_any_chat_the_last_prompt_is_shown(self):
         lines = detail_lines({"sessionId": "s", "screen": {"lines": []}, "lastPrompt": "fix it"}, 60)
         assert plain(lines)[-2:] == ["LAST PROMPT", "  fix it"]
+
+    def test_it_says_why_an_agent_waits_and_where_it_works(self):
+        detail = {"sessionId": "s", "state": "waiting", "why": "Permission to run Bash: make", "cwd": "/work/shop"}
+        text = plain(detail_lines({**detail, "recentTools": [{"name": "Bash", "detail": "make", "ok": False}]}, 60))
+        assert "Permission to run Bash: make" in text
+        assert "/work/shop" in text
+        assert "  Bash  make  failed" in text
 
     def test_nothing_is_wider_than_the_pane(self):
         wide = [[{"t": "x" * 50, "b": 1}, {"t": "y" * 50, "fg": 3}]]
@@ -331,13 +361,18 @@ class FakeDaemon:
         ]
         self.lines = [[{"t": "● all done"}]]
         self.extra: dict = {}
+        self.sessions: list[dict] = []
         self.acted: list = []
         self.refusal: str | None = None
 
     def get(self, path):
-        return {"agents": self.agents} if path == "/api/world" else {}
+        if path == "/api/world":
+            sizes = Counter(a["group"] for a in self.agents if a.get("group"))
+            return {"agents": self.agents, "groups": [group(g, n) for g, n in sizes.items()]}
+        return {"sessions": self.sessions} if path == "/api/sessions" else {}
 
-    def detail(self, sid):
+    def detail(self, sid, screen=True):
+        self.asked_for_screen = screen
         return {
             "sessionId": sid,
             "name": sid,
@@ -363,11 +398,15 @@ class FakeTerminal:
         self.commands: list[str] = []
         self.closed = False
         self.busy = False
+        self.size: tuple[int, int] | None = None
         self.frame = Frame([[{"t": "● all done"}], [], [{"t": "❯ "}]], cursor_y=2, cursor_x=2)
         self.past = [[{"t": f"line {i}"}] for i in range(200)]
 
     def view(self, history=False):
         return (replace(self.frame, lines=self.past) if history else self.frame) if self.alive else None
+
+    def fit(self, width, height):
+        self.size = (width, height)
 
     def send(self, data):
         self.sent += data
@@ -779,6 +818,12 @@ class TestNewSession:
         press(app, b"\x1bn")
         assert started == [str(tmp_path / "shop")]
 
+    def test_up_and_down_go_through_the_folders_agents_work_in(self, app, started, tmp_path):
+        app.agents[1]["cwd"] = str(tmp_path / "shipping")
+        app.screen.keys = [top.curses.KEY_DOWN, "\r"]
+        press(app, b"\x1bn")
+        assert started == [str(tmp_path / "shipping")]
+
     def test_esc_starts_nothing(self, app, started):
         app.screen.keys = ["\x1b"]
         press(app, b"\x1bn")
@@ -799,6 +844,239 @@ class TestNewSession:
         monkeypatch.setattr(top.shutil, "which", lambda name: None)
         press(app, b"\x1bn")
         assert "claude" in app.note
+        assert not app.focus_detail
+
+
+def test_a_faded_text_is_grey_and_a_coloured_one_is_dimmer():
+    assert faded({"t": "plain", "b": 1}) == {"t": "plain", "fg": 244, "b": 0, "d": 0}
+    assert faded({"t": "+ added", "fg": 114}) == {"t": "+ added", "fg": 114, "b": 0, "d": 1}
+
+
+def test_the_preview_is_faded_until_you_open_the_chat(app, monkeypatch):
+    drawn = []
+    monkeypatch.setattr(app, "_attr", lambda span: drawn.append(span.get("fg")) or 0)
+    app.draw()
+    assert drawn, "the details are on screen"
+    assert None not in drawn
+    press(app, RIGHT)
+    drawn.clear()
+    app.draw()
+    assert set(drawn) == {None}
+
+
+class TestPreview:
+    """In the list, the selected agent's pane is read directly, as in an open chat."""
+
+    def test_it_shows_what_the_pane_shows_now(self, app, pane):
+        app.draw()
+        pane.frame = Frame([[{"t": "● just printed"}]])
+        app.draw()
+        app.screen.find("● just printed")
+        assert app.daemon.asked_for_screen is False, "nor does the daemon read it a second time"
+        assert (app.terminal, pane.sent, pane.size) == (None, b"", None), "it is only looked at"
+
+    def test_an_agent_without_a_pane_is_shown_by_the_daemon(self, app):
+        app.daemon.lines = [[{"t": "● from the transcript"}]]
+        press(app, DOWN)
+        app.poll()
+        app.draw()
+        app.screen.find("● from the transcript")
+
+    def test_when_the_pane_closes_the_daemon_takes_over(self, app, pane, monkeypatch):
+        app.daemon.lines = [[{"t": "● what is left"}]]
+        pane.alive = False
+        monkeypatch.setattr(top.Terminal, "open", lambda pid: None)
+        app.draw()
+        app.poll()
+        app.draw()
+        app.screen.find("● what is left")
+
+
+class TestAWideWindow:
+    @pytest.fixture
+    def wide(self, app):
+        app.screen.size = (30, 185)
+        return app
+
+    def test_the_details_are_next_to_the_list(self, wide):
+        wide.draw()
+        assert " agents (" in wide.screen.rows[1]
+        assert wide.screen.rows[1].index(" details ") > top.LIST_W
+
+    def test_an_open_chat_has_the_window_to_itself(self, wide, pane):
+        press(wide, RIGHT)
+        wide.draw()
+        assert not any("agents (" in row or "│" in row for row in wide.screen.rows)
+        assert wide.screen.rows[wide.screen.find("● all done")].startswith("● all done")
+        assert pane.size == (185, 27), "and Claude draws for that size"
+        press(wide, LEFT)
+        wide.draw()
+        assert " agents (" in wide.screen.rows[1]
+
+
+ASK, FIND, MUTE, SUBAGENTS, SLEEPING = b"\x1ba", b"\x1b/", b"\x1bm", b"\x1be", b"\x1bz"
+
+
+class TestWhatNeedsYou:
+    @pytest.fixture
+    def bells(self, app, monkeypatch):
+        rung = []
+        monkeypatch.setattr(top.curses, "beep", lambda: rung.append(1))
+        for a in app.daemon.agents:
+            a["group"] = "working"
+        app.poll(force=True)
+        return rung
+
+    def needs(self, app, index: int, **more) -> None:
+        app.daemon.agents[index].update(group="needs_you", unread=True, **more)
+        app.poll(force=True)
+        app.poll(force=True)
+
+    def test_the_bell_rings_once(self, app, bells):
+        self.needs(app, 1)
+        assert len(bells) == 1
+
+    def test_not_for_the_open_chat_nor_for_a_guess_nor_when_muted(self, app, bells):
+        press(app, RIGHT)
+        self.needs(app, 0)
+        app.type(LEFT)
+        self.needs(app, 1, waitingInferred=True)
+        app.daemon.agents[1].update(group="working", waitingInferred=False)
+        app.poll(force=True)
+        press(app, MUTE)
+        self.needs(app, 1)
+        assert bells == []
+
+    def test_the_open_chat_rings_once_when_you_have_walked_away(self, app, bells, monkeypatch):
+        press(app, RIGHT)
+        self.needs(app, 0)
+        assert bells == [], "you were just typing"
+        monkeypatch.setattr(app, "last_key", app.last_key - top.AWAY_S - 1)
+        app.poll(force=True)
+        app.poll(force=True)
+        assert len(bells) == 1
+
+    def test_leaving_a_chat_whose_question_you_have_seen_does_not_ring(self, app, bells):
+        press(app, RIGHT)
+        self.needs(app, 0)
+        app.type(LEFT)
+        app.poll(force=True)
+        assert bells == []
+
+    def test_alt_a_opens_the_next_one_and_reads_it(self, app, bells):
+        self.needs(app, 1)
+        press(app, ASK)
+        assert (app.selected, app.focus_detail) == ("b", True)
+        assert app.daemon.acted == [("b", "read", None)]
+
+    def test_alt_a_says_so_when_nobody_does(self, app, bells):
+        press(app, ASK)
+        assert not app.focus_detail
+        assert "nobody" in app.note
+
+    def test_selecting_an_unread_agent_does_not_read_it(self, app, bells):
+        self.needs(app, 1)
+        press(app, UP, DOWN)
+        assert app.daemon.acted == []
+
+
+class TestFolding:
+    def test_alt_e_unfolds_the_subagents_of_the_selected_agent(self, app):
+        app.daemon.agents.insert(1, agent("helper", "working", parentSessionId="a", isSubagent=True, group="working"))
+        app.daemon.agents[0]["group"] = "working"
+        app.poll(force=True)
+        app.draw()
+        assert any("+1 a" in row for row in app.screen.rows)
+        press(app, SUBAGENTS)
+        app.draw()
+        assert any("↳ helper" in row for row in app.screen.rows)
+
+    def test_alt_z_shows_every_sleeping_agent(self, app):
+        app.daemon.agents = [agent(f"s{i:02}", "sleeping", group="sleeping", lastPrompt="x") for i in range(40)]
+        app.poll(force=True)
+        app.draw()
+        assert "s39" not in app._ids()
+        press(app, SLEEPING)
+        assert "s39" in app._ids()
+
+
+class TestClosedSessions:
+    @pytest.fixture
+    def resumed(self, app, pane, monkeypatch, tmp_path):
+        """Sessions that were resumed, with the folder. Agent `b` is closed."""
+        started = []
+        app.daemon.extra = {"closed": True, "resumeFolder": str(tmp_path)}
+        app.daemon.sessions = [
+            {"sessionId": "x", "name": "Old plan", "repo": "shop", "account": "work", "state": "dismissed"},
+            {"sessionId": "b", "name": "b", "repo": "village", "account": None, "state": "sleeping"},
+        ]
+        monkeypatch.setattr(top.shutil, "which", lambda name: "/bin/" + name)
+        monkeypatch.setattr(top, "running_sessions", dict)
+        monkeypatch.setattr(
+            top.Terminal, "start", lambda folder, claude, resume=None: started.append((folder, resume)) or pane
+        )
+        return started
+
+    def test_opening_one_only_reads_it_and_enter_resumes_it(self, app, pane, resumed, tmp_path):
+        press(app, DOWN, RIGHT)
+        app.poll(force=True)
+        app.draw()
+        assert "closed, enter resumes it" in app.screen.rows[1]
+        assert resumed == []
+        press(app, "\r")
+        assert resumed == [(str(tmp_path), "b")]
+        app.type(b"hi")
+        assert pane.sent == b"hi"
+
+    def test_one_that_runs_elsewhere_is_not_started_twice(self, app, resumed, monkeypatch):
+        monkeypatch.setattr(top, "running_sessions", lambda: {"b": 7})
+        press(app, DOWN, RIGHT)
+        app.poll(force=True)
+        press(app, "\r")
+        assert resumed == []
+        assert "already running" in app.note
+
+    def test_a_folder_that_is_gone_is_a_note(self, app, resumed):
+        app.daemon.extra["resumeFolder"] = "/no/such/folder"
+        press(app, DOWN, RIGHT)
+        app.poll(force=True)
+        press(app, "\r")
+        assert resumed == []
+        assert "/no/such/folder" in app.note
+
+    def test_one_that_is_not_in_the_list_is_found_by_name_and_resumed(self, app, resumed, tmp_path):
+        app.screen.keys = [*"old", "\r"]
+        press(app, FIND)
+        app.poll(force=True)
+        assert (app.selected, app.focus_detail) == ("x", True)
+        press(app, "\r")
+        assert resumed == [(str(tmp_path), "x")]
+
+    @pytest.mark.parametrize("size", [(12, 40), (50, 185)])
+    def test_the_popup_says_how_to_close_it(self, app, resumed, size):
+        app.screen.size = size
+        app.screen.keys = ["\x1b"]
+        press(app, FIND)
+        row = app.screen.find("esc or alt+← close")
+        assert "╰" in app.screen.rows[row + 1], "on the last line of the popup"
+        assert "│ esc or alt+← close   enter" in app.screen.rows[row]
+        left = app.screen.rows[row].index("│ esc")
+        assert not app.screen.rows[row - 1][left + 1 :].split("│")[0].strip(), "with nothing showing through above it"
+
+    def test_alt_left_closes_the_popup_and_keeps_the_open_chat(self, app, pane, resumed):
+        press(app, RIGHT)
+        app.screen.keys = ["o", "\x1b", *"[1;3D"]
+        app.type(FIND)
+        assert app.screen.keys == []
+        assert (app.selected, app.focus_detail, app.terminal) == ("a", True, pane)
+
+    def test_the_results_are_picked_with_the_arrows_and_esc_leaves(self, app, resumed):
+        app.screen.keys = [top.curses.KEY_DOWN, "\r"]
+        press(app, FIND)
+        assert app.selected == "b"
+        app.type(LEFT)
+        app.screen.keys = ["\x1b"]
+        press(app, FIND)
         assert not app.focus_detail
 
 

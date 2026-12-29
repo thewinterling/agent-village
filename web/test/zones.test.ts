@@ -18,6 +18,7 @@ import {
   type ZoneId,
   bedPosition,
   deskPosition,
+  housed,
   layout,
   signAnchor,
   slotPosition,
@@ -30,6 +31,7 @@ import {
 function agent(overrides: Partial<Agent> & { sessionId: string }): Agent {
   return {
     source: "claude",
+    account: null,
     state: "working",
     stateSince: "2026-10-13T08:00:00Z",
     stateAgeS: 1,
@@ -63,7 +65,9 @@ function agent(overrides: Partial<Agent> & { sessionId: string }): Agent {
     toolCount: 0,
     waitingInferred: false,
     waitingReason: null,
-    needsAttention: false,
+    unread: false,
+    why: null,
+    group: "working",
     appearance: {
       body: "#fff", hair: "#000", hat: "none", height: 1, girth: 1, gaitPhase: 0, accessory: "none",
       skin: "#eec4a2", hairStyle: "short", trousers: "#37405a",
@@ -77,7 +81,7 @@ describe("zoneFor", () => {
     ["working", "workshop"],
     ["thinking", "workshop"],
     ["waiting", "park"],
-    ["blocked", "infirmary"],
+    ["failed", "infirmary"],
     ["compacting", "library"],
     ["done", "cafe"],
     ["spawning", "door"],
@@ -89,7 +93,7 @@ describe("zoneFor", () => {
 
   it("covers every state", () => {
     const states: AgentState[] = [
-      "spawning", "thinking", "working", "waiting", "blocked", "compacting", "done", "gone",
+      "spawning", "thinking", "working", "waiting", "failed", "compacting", "done", "gone",
     ];
     for (const state of states) expect(ZONES[zoneFor({ state })]).toBeDefined();
   });
@@ -112,7 +116,7 @@ describe("zone info", () => {
   it("accounts for every state exactly once across the zones", () => {
     const listed = Object.keys(ZONES).flatMap((id) => statesIn(id as ZoneId));
     expect(listed.sort()).toEqual(
-      ["blocked", "compacting", "done", "gone", "sleeping", "spawning", "thinking", "waiting", "working"],
+      ["compacting", "done", "failed", "gone", "sleeping", "spawning", "thinking", "waiting", "working"],
     );
   });
 });
@@ -501,13 +505,23 @@ describe("layout", () => {
 describe("state colours", () => {
   it("defines a colour for every state", () => {
     const states: AgentState[] = [
-      "spawning", "thinking", "working", "waiting", "blocked", "compacting", "done", "gone",
+      "spawning", "thinking", "working", "waiting", "failed", "compacting", "done", "gone",
     ];
     for (const state of states) expect(STATE_COLOUR[state]).toBeTypeOf("number");
   });
 
-  it("makes waiting and blocked visually distinct from everything calm", () => {
+  it("makes waiting and failed visually distinct from everything calm", () => {
     expect(STATE_COLOUR.waiting).not.toBe(STATE_COLOUR.done);
-    expect(STATE_COLOUR.blocked).not.toBe(STATE_COLOUR.working);
+    expect(STATE_COLOUR.failed).not.toBe(STATE_COLOUR.working);
+  });
+});
+
+describe("housed", () => {
+  it("gives the beds to the newest sleepers and always has room for everyone awake", () => {
+    const sleepers = Array.from({ length: HOTEL_BEDS + 5 }, (_, i) => agent({ sessionId: `s${i}`, state: "sleeping" }));
+    const ids = housed([...sleepers, agent({ sessionId: "busy" })]).map((a) => a.sessionId);
+    expect(ids).toHaveLength(HOTEL_BEDS + 1);
+    expect(ids).toContain("s0");
+    expect(ids).toContain("busy");
   });
 });

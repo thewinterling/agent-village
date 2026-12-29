@@ -7,19 +7,26 @@ Each agent is an avatar in an isometric 3D village. Where it stands tells you wh
 | Zone       | State                 | Meaning                                              |
 | ---------- | --------------------- | ---------------------------------------------------- |
 | Workshop   | `thinking`, `working` | Busy. Nothing needed from you.                       |
-| Park bench | `waiting`             | **Blocked on you** - a permission prompt or question. |
-| Infirmary  | `blocked`             | A tool call failed.                                  |
+| Park bench | `waiting`             | **Needs your answer** - a permission prompt or question. |
+| Infirmary  | `failed`              | The turn ended in an error. Stays until you read it. |
 | Library    | `compacting`          | Compacting its context.                              |
 | Cafe       | `done`                | Finished its turn.                                   |
-| Hotel      | `sleeping`            | Finished over an hour ago. The day's work, parked.   |
+| Hotel      | `sleeping`            | Closed, or a Cursor agent done for an hour. Newest 24. |
 | Front door | `spawning`, `gone`    | Arriving or leaving.                                 |
+
+Every view sorts agents into the same groups: **Needs you** (waiting, or finished or failed and
+still unread), **Working**, **Idle** and **Sleeping**. The last active one is on top of its group.
+Opening an agent in any view marks it read in all of them. Subagents are folded into their parent.
+
+A Claude session stays for as long as Claude Code keeps its transcript. Closing it only puts it to
+sleep, and `agent-top` can resume it.
 
 Hover an avatar for a summary card; click for the full drawer (the agent's terminal, recent
 tools, token spend, and a `claude --resume` command you can copy).
 
 The terminal is exactly what Claude Code printed: for a Claude session running in tmux it is read
 straight off the pane (`tmux capture-pane`, last 3000 lines, colours kept). Everything else -
-Cursor agents, sessions outside tmux, finished ones - is rebuilt from the transcript in Claude
+Cursor agents, sessions outside tmux, closed ones - is rebuilt from the transcript in Claude
 Code's layout: `❯` prompts, `●` replies and tool calls, `⎿` results cut to three lines.
 
 ## Running it
@@ -33,8 +40,9 @@ cd web && npm install && npm run build && cd ..
 `villaged` binds to loopback and should stay that way: the event stream carries prompt text and
 file paths out of your work repos.
 
-On first start it backfills recent sessions from the Claude and Cursor transcript files, so the
-village is populated before any hook has fired. `--backfill-hours 0` turns that off.
+On start it backfills every saved Claude session and the last 12 hours of Cursor agents from their
+transcript files, so the village is populated before any hook has fired. That takes a few seconds.
+`--backfill-hours` limits how far back it looks, and 0 turns it off.
 
 ### From the terminal
 
@@ -51,11 +59,16 @@ actions:
 | Key                | What                                                                            |
 | ------------------ | ------------------------------------------------------------------------------- |
 | `alt+↑↓`           | Pick the agent. In a chat, go straight to the next one's.                       |
+| `alt+a`            | Open the next agent that needs you.                                             |
+| `alt+/`            | Find any session by name, repo or account, closed and dismissed ones included.  |
 | `alt+→`, `alt+←`   | Open the chat, go back to the list.                                             |
-| `alt+n`            | New Claude session. Asks for a folder, `tab` completes it, and opens the chat.  |
+| `alt+n`            | New Claude session. Asks for a folder, `tab` completes it, `↑↓` go through     |
+|                    | recent ones. Opens the chat.                                                    |
 |                    | `alt+→` on the list's last row does the same.                                   |
 | `alt+r`            | Rename, in Claude Code too when it is idle.                                     |
 | `alt+s`, `alt+d`   | Stop, dismiss. Both ask first, and only `y` goes ahead.                         |
+| `alt+z`, `alt+e`   | Show all sleeping sessions, the selected agent's subagents.                     |
+| `alt+m`            | Mute the bell.                                                                  |
 | `alt+u`            | Show or hide the token usage chart, hidden by default.                          |
 | `alt+q`            | Quit.                                                                           |
 
@@ -70,12 +83,21 @@ A session that runs in the background (`claude --bg`, or `←` in Claude) works 
 so `agent-top` opens a hidden one with `claude attach` for as long as its chat is open. `alt+s` leaves
 it alone: its process is a service shared by all background sessions. `claude stop <id>` stops it.
 
+An open chat has the window to itself. In a window of 140 columns or more the details are next to
+the list instead of under it, and faded while you are in the list. While a session is open and you
+are not looking at its own window, that window is resized to fit, so Claude draws for the size you
+see. It gets its size back when you leave.
+
+The terminal bell rings once when an agent starts needing you. If its chat is open, it only rings
+once you have pressed no key for a minute. The name of `agent-top`'s tmux window says how many do.
+
+Opening a closed session shows its chat, and `enter` resumes it in the folder it was started in, in a
+tmux window of its own. The list shows as many of them as fit, newest first.
+
 Other sessions are read only, with the reason in the title. `↑↓`, `PgUp`/`PgDn` and `Home`/`End`
 scroll them.
 
-A new session runs in a tmux window of its own, which closes when Claude exits. The last
-active session is on top. Agents in the middle of a turn count as active now and lead the list, and
-one that needs you lights up. Sessions that never
+A new session runs in a tmux window of its own, which closes when Claude exits. Sessions that never
 got a prompt and have no process left are not listed. A narrow window drops the less important
 columns to keep the names readable.
 
@@ -115,6 +137,11 @@ village registers on none of them, and `hookinstall.py` raises if anyone adds on
 
 Hooks apply to sessions started after the install. Restart Cursor and any running `claude` to
 pick them up.
+
+## Prompting agents
+
+A prompt is typed into the agent's tmux pane. It is refused while the agent is `waiting`: typing
+`1` at a permission prompt approves it.
 
 ## Stopping and dismissing agents
 
@@ -172,6 +199,16 @@ The daemon's core is a pure reducer, `(World, VillageEvent) -> World`, plus a `t
 for time-based transitions. Both are side-effect free, which is why the state machine can be
 tested without a running agent, a socket, or a clock.
 
+### Accounts
+
+If you use more than one Claude login, each session shows which one it runs under. Name them in
+`~/.agent-village/accounts.json` and restart the daemon. Without a name you see the first six
+characters of the id, which is also what to look for in `organizationUuid` in the transcripts.
+
+```json
+{ "<organization uuid>": "work", "<organization uuid>": "private" }
+```
+
 ### Names
 
 A session goes by the name Claude Code gave it, exactly as it is there. A name you give it in the
@@ -215,8 +252,8 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 438 tests
-cd web && npx vitest run  # 114 tests
+.venv/bin/pytest          # 514 tests
+cd web && npx vitest run  # 116 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs both suites plus the web build, the pre-commit hooks

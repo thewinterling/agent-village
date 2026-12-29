@@ -33,3 +33,10 @@ def cursor_line(event: str, ts: datetime = T0, *, pid: int | None = 11201, **pay
 @pytest.fixture
 def t0() -> datetime:
     return T0
+
+
+@pytest.fixture(autouse=True)
+def no_real_sessions(tmp_path, monkeypatch):
+    """Starting the daemon reads every saved session, and those of this machine are no business of a test."""
+    for name in ("CLAUDE_PROJECTS", "CURSOR_PROJECTS"):
+        monkeypatch.setattr(f"agent_village.transcript.{name}", tmp_path / "no-projects")
