@@ -1,6 +1,6 @@
 # Draw the session's terminal in agent-top
 
-`agent-top` is the one window for working in every Claude session, so it has to show a session and take input for it. We read the session's tmux pane many times a second, draw it next to the list, and send every key without `alt` straight to it. The alternative was to move the real pane next to the list with `swap-pane`. That was tested and works, and gives native scrolling for free, but it takes the session out of its own window, needs tmux key bindings, cannot show background sessions, and needs repair after a crash.
+`agent-top` is the one window for working in every Claude session, so it has to show a session and take input for it. We read the session's tmux pane many times a second, draw it over the whole window, and send every key without `alt` straight to it. The alternative was to move the real pane next to the list with `swap-pane`. That was tested and works, and gives native scrolling for free, but it takes the session out of its own window, needs tmux key bindings, cannot show background sessions, and needs repair after a crash.
 
 ## Consequences
 

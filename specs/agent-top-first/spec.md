@@ -38,9 +38,9 @@ The daemon decides groups, order, unread and colours and sends them. Views do no
 
 ## agent-top
 
-- From 140 columns on: list on the left (about 60 columns), session on the right.
+- From 140 columns on: list on the left (about 60 columns), details on the right. An open chat hides both and gets the whole window.
 - A row shows name, state age and repo. Model and tokens move to the details.
-- **The right side is the session's own terminal**, drawn live and typed into directly. See `docs/adr/0001-draw-the-session-in-agent-top.md`. In a narrower window it takes the place of the list.
+- **An open chat is the session's own terminal**, drawn live and typed into directly. See `docs/adr/0001-draw-the-session-in-agent-top.md`.
 - Agents without a pane (subagents, closed sessions, sessions outside tmux, Cursor) show the details view, with the reason they cannot be typed into. It gains cwd, permission mode, recent tools and files touched.
 - **Keys:** `alt` marks a key as agent-top's own. `alt+a` goes to the next agent in Needs you. The README has the full table. `p` goes.
 - **Alerts:** one terminal bell when an agent enters Needs you, unless it is open and focused. The count shows in the tmux window name. A key mutes the bell.

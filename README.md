@@ -83,9 +83,9 @@ A session that runs in the background (`claude --bg`, or `←` in Claude) works 
 so `agent-top` opens a hidden one with `claude attach` for as long as its chat is open. `alt+s` leaves
 it alone: its process is a service shared by all background sessions. `claude stop <id>` stops it.
 
-In a window of 140 columns or more the list stays on the left and the session is next to it. While a
-session is open and you are not looking at its own window, that window is resized to fit, so Claude
-draws for the size you see. It gets its size back when you leave.
+An open chat has the window to itself. In a window of 140 columns or more the details are next to the
+list instead of under it. While a session is open and you are not looking at its own window, that
+window is resized to fit, so Claude draws for the size you see. It gets its size back when you leave.
 
 The terminal bell rings once when an agent starts needing you, unless its chat is open, and the name of
 `agent-top`'s tmux window says how many do.

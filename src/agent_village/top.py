@@ -79,7 +79,7 @@ LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
 #: Same pace as the web strip; the series moves a minute at a time.
 USAGE_POLL_S = 15.0
-#: From this width on, the list stays on the left and the session is next to it.
+#: From this width on, the details are next to the list instead of under it.
 SIDE_BY_SIDE = 140
 LIST_W = 62
 #: Rows the token chart gets, eight bar heights each.
@@ -471,7 +471,6 @@ class Top:
         self.history: list[Line] = []
         self.alternate = False
         self.detail_h = 10
-        self.chat_w = 80
         #: The scroll position that shows the newest line, as of the last draw.
         self.detail_bottom = 0
         self._pairs: dict[tuple[int, int], int] = {}
@@ -588,8 +587,6 @@ class Top:
         if self.terminal or not claude or not (job := background_job(self.selected or "")):
             return
         height, width = self.screen.getmaxyx()
-        if width >= SIDE_BY_SIDE:
-            width -= LIST_W
         self.terminal = Terminal.attach(job, claude, (width, height - 3))
 
     def _detach(self) -> None:
@@ -632,37 +629,33 @@ class Top:
         if self.status != "live" and not self.agents:
             keys = "nothing to show without the daemon. start it with: villaged"
         s.addstr(height - 1, 0, fit(self.note or keys, width - 1), 0 if self.note else self.colour.get("dim", 0))
-        if width >= SIDE_BY_SIDE:
-            self._list(1, 0, body_h, LIST_W, not self.focus_detail)
-            if self.focus_detail:
-                self._chat(1, LIST_W, body_h, width - LIST_W)
-            else:
-                self._box(1, LIST_W, body_h, width - LIST_W, " details ", False)
-                self._detail(2, LIST_W + 2, body_h - 2, width - LIST_W - 4)
-            return True
         if self.focus_detail:
-            # No room for both, so reading a chat hides the list.
-            self._chat(1, 0, body_h, width)
+            # An open chat gets the whole window, so there is nothing else to look at.
+            self._chat(1, body_h, width)
+            return True
+        if width >= SIDE_BY_SIDE:
+            self._list(1, 0, body_h, LIST_W)
+            self._box(1, LIST_W, body_h, width - LIST_W, " details ", False)
+            self._detail(2, LIST_W + 2, body_h - 2, width - LIST_W - 4)
             return True
         # Roomy even when it is short, and up to half the window when it is long.
         rows = visible_rows(self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
         list_h = max(5, body_h * 2 // 5, min(len(rows) + 4, body_h // 2))
-        self._list(1, 0, list_h, width, True)
+        self._list(1, 0, list_h, width)
         self._box(1 + list_h, 0, body_h - list_h, width, " details ", False)
         self._detail(2 + list_h, 2, body_h - list_h - 2, width - 4)
         return True
 
-    def _list(self, y: int, x: int, h: int, w: int, active: bool) -> None:
+    def _list(self, y: int, x: int, h: int, w: int) -> None:
         there = sum(not a.get("isSubagent") and a.get("state") != "gone" for a in self.agents)
-        self._box(y, x, h, w, f" agents ({there}){' · muted' if self.muted else ''} ", active)
+        self._box(y, x, h, w, f" agents ({there}){' · muted' if self.muted else ''} ")
         self._table(y + 1, x + 1, h - 2, w - 2)
 
-    def _chat(self, y: int, x: int, h: int, w: int) -> None:
+    def _chat(self, y: int, h: int, w: int) -> None:
         """The open chat: the agent's own terminal, or its transcript when there is none to show.
 
         No side borders: the agent's terminal is often exactly this wide, and would wrap for them.
         """
-        self.chat_w = w
         if self.terminal and self.follow:
             self.terminal.fit(w, h - 1)
         frame = self.terminal.view() if self.terminal and self.follow else None
@@ -679,24 +672,24 @@ class Top:
         )
         cursor = None
         if frame:
-            cursor = self._live(frame, y + 1, x, h - 1, w)
+            cursor = self._live(frame, y + 1, h - 1, w)
         else:
             if self.terminal:
-                self._scroll(self.history, y + 1, x, h - 1, w)
+                self._scroll(self.history, y + 1, 0, h - 1, w)
             else:
-                self._detail(y + 1, x, h - 1, w)
+                self._detail(y + 1, 0, h - 1, w)
                 if detail.get("closed"):
                     title += "· closed, enter resumes it "
                 elif detail.get("canPrompt") is False:
                     title += f"· read only: {detail.get('promptBlockedReason')} "
             if below := self.detail_bottom - self.detail_scroll:
                 title += f"· ↓ {below} more line{'s' if below != 1 else ''} "
-        self._rule(y, x, w, title)
+        self._rule(y, w, title)
         if cursor:  # last, since drawing anything moves it
             curses.curs_set(1)
             self.screen.move(*cursor)
 
-    def _live(self, frame: Frame, y: int, x: int, h: int, w: int) -> tuple[int, int]:
+    def _live(self, frame: Frame, y: int, h: int, w: int) -> tuple[int, int]:
         """The pane as it is now, or its end when it does not all fit. Returns where its cursor is."""
         self.alternate, self.detail_h = frame.alternate, h
         rows: list[Line] = []
@@ -708,11 +701,11 @@ class Top:
                 at = len(rows) + min(frame.cursor_x // w, len(folded) - 1)
             rows += folded
         top = min(at, max(0, len(rows) - h))
-        self._rows(rows[top : top + h], y, x, w)
-        return y + at - top, x + frame.cursor_x % w
+        self._rows(rows[top : top + h], y, 0, w)
+        return y + at - top, frame.cursor_x % w
 
-    def _rule(self, y: int, x: int, w: int, title: str = "") -> None:
-        self.screen.addstr(y, x, ("──" + title)[:w].ljust(w, "─"), self.colour.get("frame", 0))
+    def _rule(self, y: int, w: int, title: str = "") -> None:
+        self.screen.addstr(y, 0, ("──" + title)[:w].ljust(w, "─"), self.colour.get("frame", 0))
 
     def _popup(self, title: str, body: str, keys: str, field: tuple[str, int] | None = None) -> None:
         """A dialog in the middle of the window, with a text field when given its text and cursor."""
@@ -778,13 +771,13 @@ class Top:
         s.addstr(y, x, format_row([c for c, _ in COLUMNS], widths), curses.A_BOLD | self.colour.get("dim", 0))
         self.list_h = room = h - 1
         lines = self.rows()
-        total = len(lines) + (not self.focus_detail)
+        total = len(lines) + 1  # and the row for a new session
         picked = (i for i, r in enumerate(lines) if r.get("sessionId") == self.selected)
         at = len(lines) if self.selected == NEW else next(picked, 0)
         top = max(0, min(at - room // 2, total - room))
         now = datetime.now(UTC)
         dim = self.colour.get("dim", 0)
-        if not self.focus_detail and total <= top + room:
+        if total <= top + room:
             attr = curses.A_REVERSE if self.selected == NEW else dim
             gap = 1 if total < room else 0  # set apart from the agents when there is room
             s.addstr(y + total - top + gap, x, fit(NEW_ROW, w), attr)
@@ -1181,7 +1174,8 @@ class Top:
             frame = self.terminal.view(history=True) if pages < 0 else None
             if not frame:
                 return
-            self.history = [row for line in frame.lines for row in fold(line, self.chat_w)]
+            width = self.screen.getmaxyx()[1]
+            self.history = [row for line in frame.lines for row in fold(line, width)]
             self.detail_scroll = max(0, len(self.history) - self.detail_h)
             self.follow = False
         self.detail_scroll = max(0, self.detail_scroll + pages * self.detail_h)

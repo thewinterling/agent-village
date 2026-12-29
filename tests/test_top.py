@@ -845,30 +845,26 @@ class TestNewSession:
         assert not app.focus_detail
 
 
-class TestSideBySide:
-    """In a wide window the list stays, and the session is next to it."""
-
+class TestAWideWindow:
     @pytest.fixture
     def wide(self, app):
         app.screen.size = (30, 185)
         return app
 
-    def test_an_open_chat_leaves_the_list_on_screen(self, wide, pane):
-        press(wide, RIGHT)
+    def test_the_details_are_next_to_the_list(self, wide):
         wide.draw()
-        row = wide.screen.rows[wide.screen.find("● all done")]
-        assert row.index("● all done") == top.LIST_W
-        assert any(row.startswith("│done ") for row in wide.screen.rows)
-        assert wide.screen.cursor == (wide.screen.find("❯"), top.LIST_W + 2)
-
-    def test_claude_is_given_the_size_it_is_shown_at(self, wide, pane):
-        press(wide, RIGHT)
-        wide.draw()
-        assert pane.size == (185 - top.LIST_W, 27)
-
-    def test_without_an_open_chat_the_details_are_there(self, wide):
-        wide.draw()
+        assert " agents (" in wide.screen.rows[1]
         assert wide.screen.rows[1].index(" details ") > top.LIST_W
+
+    def test_an_open_chat_has_the_window_to_itself(self, wide, pane):
+        press(wide, RIGHT)
+        wide.draw()
+        assert not any("agents (" in row or "│" in row for row in wide.screen.rows)
+        assert wide.screen.rows[wide.screen.find("● all done")].startswith("● all done")
+        assert pane.size == (185, 27), "and Claude draws for that size"
+        press(wide, LEFT)
+        wide.draw()
+        assert " agents (" in wide.screen.rows[1]
 
 
 ASK, FIND, MUTE, SUBAGENTS, SLEEPING = b"\x1ba", b"\x1b/", b"\x1bm", b"\x1be", b"\x1bz"
