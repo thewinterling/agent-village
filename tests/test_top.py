@@ -989,6 +989,17 @@ class TestClosedSessions:
         press(app, "\r")
         assert resumed == [(str(tmp_path), "x")]
 
+    @pytest.mark.parametrize("size", [(12, 40), (50, 185)])
+    def test_the_popup_says_how_to_close_it(self, app, resumed, size):
+        app.screen.size = size
+        app.screen.keys = ["\x1b"]
+        press(app, FIND)
+        row = app.screen.find("esc close")
+        assert "╰" in app.screen.rows[row + 1], "on the last line of the popup"
+        assert "│ esc close   enter open" in app.screen.rows[row]
+        left = app.screen.rows[row].index("│ esc")
+        assert not app.screen.rows[row - 1][left + 1 :].split("│")[0].strip(), "with nothing showing through above it"
+
     def test_the_results_are_picked_with_the_arrows_and_esc_leaves(self, app, resumed):
         app.screen.keys = [top.curses.KEY_DOWN, "\r"]
         press(app, FIND)

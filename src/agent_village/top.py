@@ -1048,10 +1048,10 @@ class Top:
         s = self.screen
         if self._paint():
             height, width = s.getmaxyx()
-            w, rows = min(100, width - 4), min(15, height - 7)
-            y, x = (height - rows - 5) // 2, (width - w) // 2
+            w, rows = min(100, width - 4), min(15, height - 8)
+            y, x = (height - rows - 6) // 2, (width - w) // 2
             field, _, cursor_x = input_view(text, at, w - 4, 1)
-            self._box(y, x, rows + 5, w, f" find a session ({len(hits)}) ")
+            self._box(y, x, rows + 6, w, f" find a session ({len(hits)}) ")
             top = max(0, picked - rows + 1)
             blank = [""] * (rows - len(hits[top : top + rows]))
             names = [
@@ -1059,9 +1059,11 @@ class Top:
                 + f" {fit(h.get('repo') or '', 16)} {fit(h['state'], 9)} {fit(ago(h.get('lastEventAt')), 10)}"
                 for h in hits[top : top + rows]
             ]
-            for i, line in enumerate([*field, "", *names, *blank, "enter open   ↑↓ pick   esc cancel"], start=1):
+            for i, line in enumerate([*field, "", *names, *blank, ""], start=1):
                 chosen = names and i == 3 + picked - top
                 s.addstr(y + i, x + 1, fit(" " + line, w - 2), curses.A_REVERSE if chosen else 0)
+            hint = "esc close   enter open   ↑↓ pick"
+            s.addstr(y + rows + 4, x + 1, fit(" " + hint, w - 2), curses.A_BOLD | self.colour.get("frame", 0))
             curses.curs_set(1)
             s.move(y + 1, x + 2 + cursor_x)
         s.refresh()
