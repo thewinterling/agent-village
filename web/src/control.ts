@@ -30,7 +30,7 @@ async function post(path: string, payload: unknown = {}): Promise<void> {
   }
 }
 
-/** Send the agent's process a Ctrl-C. Claude CLI only; the daemon enforces that. */
+/** Send the agent's process a Ctrl-C. Not for Cursor; the daemon enforces that. */
 export async function stopAgent(sessionId: string): Promise<void> {
   await post(`/api/agents/${encodeURIComponent(sessionId)}/stop`);
 }
@@ -45,7 +45,7 @@ export async function markRead(sessionId: string): Promise<void> {
   await post(`/api/agents/${encodeURIComponent(sessionId)}/read`);
 }
 
-/** Type a prompt into the agent's terminal and press enter. Claude CLI under tmux only. */
+/** Type a prompt into the agent's terminal and press enter. Under tmux only. */
 export async function promptAgent(sessionId: string, text: string): Promise<void> {
   await post(`/api/agents/${encodeURIComponent(sessionId)}/prompt`, { text });
 }

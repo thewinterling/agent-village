@@ -62,7 +62,7 @@ export interface Appearance {
 
 export interface Agent {
   sessionId: string;
-  source: "claude" | "cursor";
+  source: "claude" | "cursor" | "opencode";
   /** The Claude account it runs under, by the user's name for it. Null when unknown. */
   account: string | null;
   state: AgentState;

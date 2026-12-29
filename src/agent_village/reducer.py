@@ -19,6 +19,7 @@ from datetime import datetime
 from .models import (
     MAX_FILES_TOUCHED,
     MAX_RECENT_TOOLS,
+    MID_TURN,
     RECENT_PROMPTS,
     Agent,
     AgentState,
@@ -40,10 +41,10 @@ class ReducerConfig:
     cursor_silence_waiting_s: float = 45.0
     #: Move finished agents out of the cafe so it doesn't fill up with the morning's sessions.
     #: They go to bed rather than home: a day's work stays on the map, just out of the way.
-    #: Not for a Claude session that is still open: closing it is what sends it to bed.
+    #: Not for a session that is still open: closing it is what sends it to bed.
     done_to_hotel_s: float = 3600.0
     #: Any subagent or Cursor agent silent this long is presumed dead even without a SessionEnd.
-    #: Claude sessions have no such limit: they stay for as long as Claude Code keeps them.
+    #: Claude and opencode sessions have no such limit: they stay for as long as they are saved.
     stale_to_gone_s: float = 86400.0
 
 
@@ -71,6 +72,12 @@ _ACTIVITY_KINDS = frozenset(
 
 #: Why a session ended when it lives on under another id. The old one would be a second copy.
 MOVED = "continued in another session"
+
+#: Why it ended when it is no longer saved, or was put away where it was saved. Nothing is left to resume.
+REMOVED = "archived or deleted"
+
+#: What is over when a turn is.
+_TURN_OVER = {"open_tools": (), "current_tool": None, "questions": ()}
 
 #: States an agent is in once its turn is over.
 _FINISHED = frozenset({AgentState.DONE, AgentState.FAILED, AgentState.SLEEPING})
@@ -113,14 +120,14 @@ def _set_state(agent: Agent, state: AgentState, ts: datetime, **fields) -> Agent
 
 def _finish(agent: Agent, state: AgentState, ts: datetime, **fields) -> Agent:
     """End the turn. A subagent reports to its parent, so there is nothing in it for you to read."""
-    return _set_state(agent, state, ts, unread=not agent.is_subagent, open_tools=(), current_tool=None, **fields)
+    return _set_state(agent, state, ts, unread=not agent.is_subagent, **_TURN_OVER, **fields)
 
 
 def close(agent: Agent, ts: datetime, reason: str | None) -> Agent:
     """Its process is gone. A conversation goes to sleep, because it can be resumed. The rest leaves."""
-    if not agent.is_conversation or reason == MOVED:
-        return _set_state(agent, AgentState.GONE, ts, waiting_reason=reason)
-    return _set_state(agent, AgentState.SLEEPING, ts, waiting_reason=reason, pid=None, open_tools=(), current_tool=None)
+    if not agent.is_conversation or reason in (MOVED, REMOVED):
+        return _set_state(agent, AgentState.GONE, ts, waiting_reason=reason, **_TURN_OVER)
+    return _set_state(agent, AgentState.SLEEPING, ts, waiting_reason=reason, pid=None, **_TURN_OVER)
 
 
 def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
@@ -165,13 +172,13 @@ def _open_tool(agent: Agent, event: VillageEvent) -> Agent:
 def _after_tool_state(agent: Agent) -> AgentState:
     """What a finished tool call implies the agent is doing now.
 
-    Claude reports tool starts, so an empty tool stack really does mean the model is between
+    Claude and opencode report tool starts, so an empty tool stack really does mean the model is between
     calls and generating. Cursor never reports starts - every "before" hook there is a
     permission hook we refuse to register - so its stack is *always* empty, and reading that
     as "no tool running" parked the avatar in `thinking` for an entire turn of solid tool use.
     For that source a completion is the only evidence of work we ever get.
     """
-    if agent.open_tools or agent.source is not Source.CLAUDE:
+    if agent.open_tools or agent.source is Source.CURSOR:
         return AgentState.WORKING
     return AgentState.THINKING
 
@@ -241,14 +248,14 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             existing = world.agents.get(event.session_id)
             if existing is not None:
                 # A genuine restart under a reused id: keep the avatar, reset the turn.
-                agent = _set_state(agent, AgentState.SPAWNING, ts, open_tools=(), current_tool=None)
+                agent = _set_state(agent, AgentState.SPAWNING, ts, **_TURN_OVER)
             else:
                 agent = _set_state(agent, AgentState.SPAWNING, ts)
             agent = replace(agent, is_background=event.is_background or agent.is_background)
 
         case EventKind.SESSION_RESUME:
             # Must not spawn a twin. The avatar simply walks back in.
-            agent = _set_state(agent, AgentState.DONE, ts, unread=False, open_tools=(), current_tool=None)
+            agent = _set_state(agent, AgentState.DONE, ts, unread=False, **_TURN_OVER)
 
         case EventKind.SESSION_END:
             agent = replace(close(agent, ts, event.reason), unread=False)  # you closed it, so you were there
@@ -297,6 +304,21 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             # must not drop a Claude agent to `thinking` while its siblings are still running.
             agent = _set_state(agent, _after_tool_state(agent), ts, files_touched=files)
 
+        case EventKind.NEEDS_INPUT if event.tool_id:
+            agent = _set_state(
+                agent,
+                AgentState.WAITING,
+                ts,
+                waiting_inferred=False,
+                waiting_reason=event.reason,
+                questions=(*agent.questions, (event.tool_id, event.text)),
+            )
+
+        case EventKind.ANSWERED:
+            agent = replace(agent, questions=tuple(q for q in agent.questions if q[0] != event.tool_id))
+            if not agent.questions and agent.state is AgentState.WAITING:
+                agent = _set_state(agent, AgentState.WORKING, ts, waiting_reason=None)
+
         case EventKind.NEEDS_INPUT:
             # Claude repeats an unanswered request a few seconds later as a vaguer notification.
             # Keep the first wording: it names the command.
@@ -334,7 +356,7 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             agent = _set_state(agent, AgentState.WORKING, ts)
 
         case EventKind.SUBAGENT_STOP:
-            agent = _set_state(agent, AgentState.GONE, ts)
+            agent = _set_state(agent, AgentState.GONE, ts, **_TURN_OVER)
 
         case EventKind.PR_LINK:
             if event.pr_url and all(p.url != event.pr_url for p in agent.pr_links):
@@ -345,6 +367,9 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
 
         case EventKind.TITLE:
             agent = replace(agent, title=event.title or agent.title)
+            before = world.agents.get(event.session_id)
+            if agent.source is Source.OPENCODE and before and before.title and before.title != agent.title:
+                agent = replace(agent, custom_title=None)  # it is only named twice when you rename it there
 
         case EventKind.RENAME:
             agent = replace(agent, custom_title=event.text or None)
@@ -380,6 +405,8 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
         case _:
             return world.with_agent(agent)
 
+    if agent.questions and agent.state in MID_TURN and agent.state is not AgentState.WAITING:
+        agent = replace(agent, state=AgentState.WAITING, state_since=world.agents[agent.session_id].state_since)
     return world.with_agent(agent)
 
 
@@ -405,8 +432,13 @@ def _tick_agent(agent: Agent, now: datetime, config: ReducerConfig) -> Agent:
 
     silent_s = (now - agent.last_event_at).total_seconds()
 
-    if silent_s > config.stale_to_gone_s and (agent.source is not Source.CLAUDE or agent.is_subagent):
-        return _set_state(agent, AgentState.GONE, now, waiting_reason="stale")
+    if silent_s > config.stale_to_gone_s:
+        if agent.source is Source.CURSOR or agent.is_subagent:
+            return _set_state(agent, AgentState.GONE, now, waiting_reason="stale")
+        # Its server died with the turn, and there is no process of its own to notice that by.
+        busy = agent.state in MID_TURN and agent.state is not AgentState.WAITING
+        if agent.source is Source.OPENCODE and busy:
+            return close(agent, now, "stale")
 
     # Cursor cannot tell us it is waiting, so mid-turn silence is the only clue. `WORKING`
     # counts as mid-turn here too: with no tool-start events a busy Cursor agent now sits in

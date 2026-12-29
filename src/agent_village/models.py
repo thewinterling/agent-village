@@ -1,8 +1,8 @@
 """Core domain types for the village.
 
-Everything visual downstream derives from `AgentState`. Events arriving from the two very
-different hook systems are normalised into `VillageEvent` first, so the reducer never has to
-know whether it is looking at Claude Code or Cursor.
+Everything visual downstream derives from `AgentState`. Events arriving from very different
+systems are normalised into `VillageEvent` first, so the reducer hardly ever has to know whether it is
+looking at Claude Code, Cursor or opencode.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ def utcnow() -> datetime:
 class Source(StrEnum):
     CLAUDE = "claude"
     CURSOR = "cursor"
+    OPENCODE = "opencode"
 
 
 class AgentState(StrEnum):
@@ -80,7 +81,7 @@ TERMINAL_STATES = frozenset({AgentState.GONE})
 
 
 class EventKind(StrEnum):
-    """Normalised verbs. Both hook vocabularies collapse onto these."""
+    """Normalised verbs. All vocabularies collapse onto these."""
 
     SESSION_START = "session_start"
     SESSION_RESUME = "session_resume"
@@ -92,6 +93,8 @@ class EventKind(StrEnum):
     TOOL_END = "tool_end"
     TOOL_FAIL = "tool_fail"
     NEEDS_INPUT = "needs_input"
+    #: You answered. Only opencode says so by itself; for Claude see `Village._heed_reported_status`.
+    ANSWERED = "answered"
     COMPLETED = "completed"
     TURN_END = "turn_end"
     TURN_FAIL = "turn_fail"
@@ -234,6 +237,9 @@ class Agent:
     #: so a guess never looks like a fact.
     waiting_inferred: bool = False
     waiting_reason: str | None = None
+    #: The questions that are still open, as `(id, text)`, where the source tells them apart. While
+    #: there is one the agent waits, whatever else it reports.
+    questions: tuple[tuple[str, str | None], ...] = ()
     #: How often each plan file has come up, as `(name, count)`. See `plan`.
     plan_mentions: tuple[tuple[str, int], ...] = ()
     #: Finished or failed, and not opened since. Cleared by opening it in any view or by the next
@@ -250,8 +256,8 @@ class Agent:
 
     @property
     def is_conversation(self) -> bool:
-        """A Claude session you talked to yourself. Those can be resumed for as long as they are saved."""
-        return self.source is Source.CLAUDE and not self.is_subagent and bool(self.last_prompt)
+        """A session you talked to yourself. Those can be resumed for as long as they are saved."""
+        return self.source is not Source.CURSOR and not self.is_subagent and bool(self.last_prompt)
 
     @property
     def closed(self) -> bool:
@@ -321,7 +327,7 @@ class Agent:
             return None
         if self.waiting_inferred:
             return "Silent mid-turn. Cursor does not say when it is waiting, so this is a guess."
-        return self.last_assistant
+        return self.questions[0][1] if self.questions else self.last_assistant
 
     def state_age_s(self, now: datetime) -> float:
         return max(0.0, (now - self.state_since).total_seconds())

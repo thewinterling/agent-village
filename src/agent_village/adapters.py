@@ -1,10 +1,10 @@
 """Translate raw hook payloads into `VillageEvent`s.
 
-Two vocabularies arrive here and only one leaves. Everything in this module is a pure function
+Three vocabularies arrive here and only one leaves. Everything in this module is a pure function
 of a spool line, which is what makes the whole pipeline testable from recorded fixtures.
 
-Field names were taken from the Claude Code and Cursor hook references. Both are external
-schemas outside our control, so every lookup is defensive: an unknown event yields `[]` rather
+Field names were taken from the Claude Code and Cursor hook references, and for opencode from our own
+plugin in `hooks/opencode`. The first two are external schemas outside our control, so every lookup is defensive: an unknown event yields `[]` rather
 than an exception, and a missing field yields `None` rather than a `KeyError`. A hook payload
 that changes shape upstream must degrade the village, never crash the daemon.
 """
@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .models import EventKind, Source, VillageEvent, clip
+from .reducer import REMOVED
 
 SPOOL_VERSION = 1
 
@@ -88,6 +89,8 @@ def parse_record(record: dict[str, Any]) -> list[VillageEvent]:
         return _from_claude(event_name, payload, ts, pid)
     if src == Source.CURSOR:
         return _from_cursor(event_name, payload, ts, pid)
+    if src == Source.OPENCODE:
+        return _from_opencode(event_name, payload, ts)
     return []
 
 
@@ -355,5 +358,125 @@ def _from_cursor(event: str, p: dict[str, Any], ts: datetime, pid: int | None) -
             ]
         case "sessionEnd":
             return [VillageEvent(kind=EventKind.SESSION_END, reason=p.get("reason"), **base)]
+        case _:
+            return []
+
+
+# --------------------------------------------------------------------------------------
+# opencode
+# --------------------------------------------------------------------------------------
+
+#: Tools that change a file, named in their `path`.
+_OPENCODE_EDITS = frozenset({"edit", "write"})
+
+#: Why a turn was cut short by something other than you.
+_OPENCODE_CUT_SHORT = {
+    "shutdown": "The opencode server was stopped in the middle of the turn.",
+    "inactivity": "opencode gave up on the turn, because nothing came back for too long.",
+}
+
+
+def opencode_tokens(tokens: Any) -> dict[str, int]:
+    """What a step spent, counted as for Claude: without the input that was read from the cache."""
+    tokens = tokens if isinstance(tokens, dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    return {
+        "tokens_in": int(tokens.get("input") or 0) + int(cache.get("write") or 0),
+        "tokens_out": int(tokens.get("output") or 0) + int(tokens.get("reasoning") or 0),
+    }
+
+
+def _from_opencode(event: str, p: dict[str, Any], ts: datetime) -> list[VillageEvent]:
+    """What `hooks/opencode/server.js` wrote.
+
+    There is never a pid: all sessions run in one server. Which terminal shows a session is in the files
+    its terminal part writes, see `Village._sync_terminals`.
+    """
+    session_id = str(p.get("session_id") or "")
+    if not session_id:
+        return []
+
+    parent_id = p.get("parent_id") or None
+    base: dict[str, Any] = {
+        "source": Source.OPENCODE,
+        "session_id": session_id,
+        "ts": ts,
+        "cwd": p.get("cwd"),
+        "model": p.get("model"),
+        "title": clip(p.get("title"), 80),
+        "parent_session_id": parent_id,
+        "agent_type": p.get("agent_type") or None,
+        "raw_event_name": event,
+    }
+    tool_input = p.get("tool_input") if isinstance(p.get("tool_input"), dict) else {}
+    tool = {
+        "tool_name": p.get("tool"),
+        "tool_detail": _tool_detail(p.get("tool"), tool_input),
+        "tool_id": p.get("tool_id"),
+    }
+
+    match event:
+        case "session.created":
+            return [VillageEvent(kind=EventKind.SUBAGENT_START if parent_id else EventKind.SESSION_START, **base)]
+        case "session.inbox.enqueued":
+            return [VillageEvent(kind=EventKind.PROMPT_SUBMIT, text=clip(p.get("prompt")), **base)]
+        case "session.execution.started":
+            # Not always after a prompt: a subagent that reports back starts a turn as well.
+            return [VillageEvent(kind=EventKind.THOUGHT, **base)]
+        case "session.text.ended":
+            return [VillageEvent(kind=EventKind.RESPONSE, text=clip(p.get("text")), **base)]
+        case "session.tool.called":
+            return [VillageEvent(kind=EventKind.TOOL_START, **tool, **base)]
+        case "session.tool.success" if p.get("tool") in _OPENCODE_EDITS:
+            return [VillageEvent(kind=EventKind.FILE_EDIT, file_path=tool_input.get("path"), **tool, **base)]
+        case "session.tool.success":
+            return [VillageEvent(kind=EventKind.TOOL_END, **tool, **base)]
+        case "session.tool.failed":
+            return [VillageEvent(kind=EventKind.TOOL_FAIL, reason=clip(p.get("reason"), 300), **tool, **base)]
+        case "permission.asked":
+            action, resources = p.get("action") or "a tool", p.get("resources")
+            about = ", ".join(str(r) for r in resources) if isinstance(resources, list) else ""
+            text = clip(f"Permission to run {action}" + (f": {about}" if about else ""), 300)
+            return [
+                VillageEvent(
+                    kind=EventKind.NEEDS_INPUT,
+                    tool_id=p.get("question_id"),
+                    reason="permission_request",
+                    text=text,
+                    **base,
+                )
+            ]
+        case "form.created":
+            text = clip(p.get("question"), 300)
+            return [
+                VillageEvent(
+                    kind=EventKind.NEEDS_INPUT, tool_id=p.get("question_id"), reason="question", text=text, **base
+                )
+            ]
+        case "permission.replied" | "form.replied" | "form.cancelled":
+            return [VillageEvent(kind=EventKind.ANSWERED, tool_id=p.get("question_id"), **base)]
+        case "session.execution.succeeded" | "session.execution.interrupted" | "session.execution.failed" if parent_id:
+            return [VillageEvent(kind=EventKind.SUBAGENT_STOP, **base)]
+        case "session.execution.succeeded":
+            return [VillageEvent(kind=EventKind.TURN_END, **base)]
+        case "session.execution.interrupted":
+            if cut_short := _OPENCODE_CUT_SHORT.get(p.get("reason") or ""):
+                return [VillageEvent(kind=EventKind.TURN_FAIL, reason=cut_short, **base)]
+            return [VillageEvent(kind=EventKind.SESSION_RESUME, reason="interrupted", **base)]
+        case "session.execution.failed":
+            return [VillageEvent(kind=EventKind.TURN_FAIL, reason=clip(p.get("reason"), 300), **base)]
+        case "session.compaction.started":
+            return [VillageEvent(kind=EventKind.COMPACT_START, **base)]
+        case "session.compaction.ended" | "session.compaction.failed":
+            spent = VillageEvent(kind=EventKind.USAGE, **opencode_tokens(p.get("tokens")), **base)
+            return [VillageEvent(kind=EventKind.COMPACT_END, **base), spent]
+        case "session.step.ended" | "session.step.failed":
+            return [VillageEvent(kind=EventKind.USAGE, **opencode_tokens(p.get("tokens")), **base)]
+        case "session.renamed":
+            return [VillageEvent(kind=EventKind.TITLE, **base)]
+        case "session.moved" | "session.step.started":
+            return [VillageEvent(kind=EventKind.CONTEXT, **base)]
+        case "session.archived" | "session.deleted":
+            return [VillageEvent(kind=EventKind.SESSION_END, reason=REMOVED, **base)]
         case _:
             return []

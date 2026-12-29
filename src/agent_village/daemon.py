@@ -10,13 +10,16 @@ import json
 import logging
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from . import opencode
 from .control import (
+    RESUME_FLAG,
     ControlConfig,
     Refused,
     capture_pane,
+    opencode_terminals,
     reported_status,
     running_sessions,
     send_prompt,
@@ -39,7 +42,7 @@ from .models import (
     utcnow,
 )
 from .reaper import ReaperConfig, dead_sessions, process_gone
-from .reducer import ReducerConfig, apply, close, tick
+from .reducer import REMOVED, ReducerConfig, apply, close, tick
 from .screen import Line, parse_ansi
 from .spool import DEFAULT_SPOOL, SpoolReader
 from .store import DEFAULT_DB, HistoryStore
@@ -91,7 +94,7 @@ class VillageConfig:
     spool_dir: Path = DEFAULT_SPOOL
     db_path: Path = DEFAULT_DB
     poll_interval_s: float = 0.25
-    #: How far back to look for Claude sessions: all of them. Claude Code decides when one is too old.
+    #: How far back to look for sessions: all of them. Claude Code and opencode decide when one is too old.
     backfill_within: timedelta = timedelta(days=36500)
     #: The same for Cursor agents, which cannot be resumed from here, so only recent ones are of use.
     cursor_backfill_within: timedelta = timedelta(hours=12)
@@ -140,8 +143,15 @@ class Village:
         self._enrich_offsets: dict[Path, int] = {}
         #: Transcripts drawn as chat, keyed by session and stamped with the transcript's
         #: size and mtime so a growing file is re-read and a finished one is not.
-        self._screens: dict[str, tuple[tuple[int, float], list[Line]]] = {}
+        self._screens: dict[str, tuple[tuple, list[Line]]] = {}
         self._last_enrich: datetime | None = None
+        #: The opencode terminals seen at the last poll, as session id to pid. See `_sync_terminals`.
+        self._terminals: dict[str, int] = {}
+        #: Sessions their terminal does not show any more, and the pid of that terminal. They close with it.
+        self._behind: dict[str, int] = {}
+        #: Up to when opencode's saved tokens are counted: for all sessions, and for those read in later.
+        self._tokens_read: datetime | None = None
+        self._tokens_read_for: dict[str, datetime] = {}
         #: The last name each session was given by `/rename` in Claude Code. See `_changed_names`.
         self._claude_names: dict[str, str] = {}
         #: Every session's custom title, kept after the agent itself is retired. See `_keep_custom_titles`.
@@ -160,6 +170,7 @@ class Village:
         Hooks only fire going forward, so without this a daemon restart would empty the village
         even though a dozen agents are still running.
         """
+        began = utcnow()
         events: list[VillageEvent] = []
         automated: list[VillageEvent] = []
         within = self.config.backfill_within
@@ -184,6 +195,15 @@ class Village:
             summary = summarise_cursor(path)
             if summary and summary.session_id:
                 events.extend(summary_to_events(summary))
+
+        if saved := opencode.saved_sessions(began - within):
+            self._tokens_read = began
+            for summary in saved:
+                events.extend(summary_to_events(summary))
+            known = {summary.session_id for summary in saved}
+            for event in opencode.spent(until=began):
+                # Subagents are long gone, but what they spent counts.
+                (events if event.session_id in known else automated).append(event)
 
         events.sort(key=lambda e: e.ts)
         for event in events:
@@ -297,10 +317,13 @@ class Village:
         now = now or utcnow()
         before = self.world
 
-        events = self.spool.drain()
+        events = [event for event in self.spool.drain() if not self._counted_already(event)]
         events.extend(self._fresh_enrichment(now))
         events.extend(self._live_titles(now))
         for event in events:
+            if event.reason == REMOVED:
+                self._remove(event.session_id)
+                continue
             if self._still_away(event):
                 continue
             if known := self._departed.pop(event.session_id, None):
@@ -312,6 +335,7 @@ class Village:
             self.store.record_events(events)
         self._keep_custom_titles(before)
 
+        self._sync_terminals(now)
         self._heed_reported_status(now)
         self.world = tick(self.world, now, self.config.reducer)
 
@@ -332,18 +356,79 @@ class Village:
         self.titler.start_due(self.world.agents.values(), now)
         return self.world is not before or bool(events)
 
+    def _counted_already(self, event: VillageEvent) -> bool:
+        """Whether a step's tokens came out of opencode's database too, as for one from before the restart."""
+        if event.source is not Source.OPENCODE or event.kind is not EventKind.USAGE:
+            return False
+        read = self._tokens_read_for.get(event.session_id, self._tokens_read)
+        return read is not None and event.ts <= read
+
+    def _remove(self, session_id: str) -> None:
+        """Forget a session that is not saved any more, and its subagents."""
+        for gone in (session_id, *(child.session_id for child in self.world.children(session_id))):
+            self.world = self.world.without_agent(gone)
+            self._departed.pop(gone, None)
+            self._known_states.pop(gone, None)
+            self._screens.pop(gone, None)
+            self._behind.pop(gone, None)
+            self.titler.forget(gone)
+
+    def _sync_terminals(self, now: datetime) -> None:
+        """Give each opencode session the terminal that shows it, and take it from those no longer shown.
+
+        A terminal shows one session at a time, and you can switch it to another. Its pid therefore says
+        where a session can be typed at, not whether it runs: that happens in opencode's server.
+        """
+        terminals = opencode_terminals(self.config.control)
+        for session_id in terminals.keys() - self._terminals.keys() - self._departed.keys():
+            if session_id not in self.world.agents:
+                self._read_in(session_id, now)
+        self._terminals = terminals
+
+        for agent in list(self.world.agents.values()):
+            if agent.source is not Source.OPENCODE or agent.is_subagent or agent.state is AgentState.GONE:
+                continue
+            pid = terminals.get(agent.session_id)
+            if agent.pid and agent.pid != pid:
+                self._behind[agent.session_id] = agent.pid
+            if pid:
+                self._behind.pop(agent.session_id, None)
+                if agent.pid == pid:
+                    continue
+                awake = {"state": AgentState.DONE, "state_since": now} if agent.state is AgentState.SLEEPING else {}
+                agent = replace(agent, pid=pid, **awake)
+            elif last := self._behind.get(agent.session_id):
+                exited = process_gone(replace(agent, pid=last), self.config.reaper)
+                if exited:
+                    del self._behind[agent.session_id]
+                if exited and agent.state not in (*MID_TURN, AgentState.SLEEPING):
+                    agent = close(agent, now, "terminal_closed")
+                else:
+                    agent = replace(agent, pid=None)  # it works on without one, or another tab is in front
+            else:
+                continue
+            self.world = self.world.with_agent(agent)
+
+    def _read_in(self, session_id: str, now: datetime) -> None:
+        """Bring in a saved session the village has no events of, such as a fork or one that was archived."""
+        for summary in opencode.saved_sessions(datetime.fromtimestamp(0, UTC), session_id):
+            self._tokens_read_for[session_id] = now
+            for event in (*summary_to_events(summary), *opencode.spent(now, session_id)):
+                self.world = apply(self.world, event, self.config.reducer)
+
     def _was_automated(self, session_id: str, source: Source) -> bool:
         path = transcript_for(session_id, source)
         return path is not None and is_automated(path)
 
     def _heed_reported_status(self, now: datetime) -> None:
-        """Notice what hooks do not tell: that you answered a question, or interrupted a turn.
+        """Notice what Claude's hooks do not tell: that you answered a question, or interrupted a turn.
 
         Without this an approved command shows as waiting until it is done, and an interrupted turn
-        never ends. Claude Code writes both to its session file. Only news from after the agent's own
+        never ends. Claude Code writes both to its session file. opencode reports both, and writes the
+        same file in case a report is lost, as when its server crashes. Only news from after the agent's own
         last change counts, and only once it has settled, since the hook for it may still be on its way.
         """
-        busy = [a for a in self.world.agents.values() if a.source is Source.CLAUDE and a.state in MID_TURN]
+        busy = [a for a in self.world.agents.values() if a.source is not Source.CURSOR and a.state in MID_TURN]
         if not busy:
             return
         reported = reported_status(self.config.control)
@@ -352,9 +437,10 @@ class Village:
             if since <= max(agent.state_since, agent.last_event_at) or (now - since) < STATUS_SETTLES:
                 continue
             if status == "busy" and agent.state is AgentState.WAITING:
-                agent = replace(agent, state=AgentState.WORKING, state_since=since, waiting_reason=None)
+                agent = replace(agent, state=AgentState.WORKING, state_since=since, waiting_reason=None, questions=())
             elif status == "idle" and not agent.is_subagent:
-                agent = replace(agent, state=AgentState.DONE, state_since=since, open_tools=(), current_tool=None)
+                over = {"open_tools": (), "current_tool": None, "questions": ()}
+                agent = replace(agent, state=AgentState.DONE, state_since=since, **over)
             else:
                 continue
             self.world = self.world.with_agent(agent)
@@ -507,8 +593,7 @@ class Village:
         for agent in self.world.agents.values():
             counts[str(agent.state)] += 1
         counts["total"] = len(self.world.agents)
-        counts["claude"] = sum(1 for a in self.world.agents.values() if a.source is Source.CLAUDE)
-        counts["cursor"] = sum(1 for a in self.world.agents.values() if a.source is Source.CURSOR)
+        counts.update({str(s): sum(a.source is s for a in self.world.agents.values()) for s in Source})
         return counts
 
     def usage(self, now: datetime | None = None) -> dict:
@@ -542,10 +627,11 @@ class Village:
         data["account"] = self._account(agent)
         path = transcript_for(session_id, agent.source) if agent.closed else None
         data["resumeFolder"] = (original_folder(path) if path else None) or agent.cwd
-        data["resumeCommand"] = f"claude --resume {agent.session_id}" if agent.source is Source.CLAUDE else None
+        flag = RESUME_FLAG.get(agent.source)
+        data["resumeCommand"] = f"{agent.source} {flag} {agent.session_id}" if flag else None
         # Shipped with the detail so the drawer can grey the Stop button out and say why,
         # instead of offering an action that is going to be refused.
-        blocked = why_not_stoppable(agent, self.config.control)
+        blocked = why_not_stoppable(agent, self.config.control, running=self._turns(agent))
         data["canStop"] = blocked is None
         data["stopBlockedReason"] = blocked
         no_prompt = self._why_not_promptable(agent)
@@ -560,9 +646,9 @@ class Village:
     def _screen(self, agent: Agent) -> dict:
         """What the agent's terminal shows: its tmux pane when it has one, else its transcript.
 
-        The pane is exactly what Claude Code printed. The transcript is drawn in the same
+        The pane is exactly what the agent printed. The transcript is drawn in the same
         layout, and cached: it runs to megabytes, too much to redo every time a drawer is
-        reopened. Keyed on the file's size and mtime, so a live session re-reads as it grows.
+        reopened. Keyed on what changes with every message, so a live session re-reads as it grows.
         """
         pane = capture_pane(agent, self.config.control)
         if pane is not None:
@@ -570,51 +656,70 @@ class Village:
         return {"source": "transcript", "lines": self._transcript_screen(agent)}
 
     def _transcript_screen(self, agent: Agent) -> list[Line]:
-        path = transcript_for(agent.session_id, agent.source)
-        if path is None:
+        if agent.source is Source.OPENCODE:
+            stamp = opencode.last_change(agent.session_id)
+        else:
+            path = transcript_for(agent.session_id, agent.source)
+            try:
+                stamp = (path.stat().st_size, path.stat().st_mtime) if path else None
+            except OSError:
+                return []
+        if stamp is None:
             return []
-        try:
-            stat = path.stat()
-        except OSError:
-            return []
-
-        stamp = (stat.st_size, stat.st_mtime)
         cached = self._screens.get(agent.session_id)
         if cached and cached[0] == stamp:
             return cached[1]
 
-        lines = session_screen(agent.session_id, agent.source)
+        if agent.source is Source.OPENCODE:
+            lines = opencode.session_screen(agent.session_id)
+        else:
+            lines = session_screen(agent.session_id, agent.source)
         self._screens[agent.session_id] = (stamp, lines)
         return lines
 
     # -- control -----------------------------------------------------------------------
 
-    def stop_agent(self, session_id: str, now: datetime | None = None) -> int:
+    def _turns(self, agent: Agent) -> list[str]:
+        """The opencode sessions to interrupt when this agent is stopped, in that order.
+
+        A subagent that ends wakes the session that started it, so that one comes last, busy or not.
+        """
+        if agent.source is not Source.OPENCODE:
+            return []
+        busy = [a.session_id for a in self.world.children(agent.session_id) if a.state in MID_TURN]
+        return [*busy, agent.session_id] if busy or agent.state in MID_TURN else []
+
+    def stop_agent(self, session_id: str, now: datetime | None = None) -> int | None:
         """Signal an agent's process. Raises `Refused` with a human-readable reason."""
         agent = self.world.agents.get(session_id)
         if agent is None:
             raise Refused("No such agent.", status=404)
-        pid = stop(agent, self.config.control)
+        pid = stop(agent, self.config.control, running=self._turns(agent))
         # Do not pre-empt the state here. The agent's own SessionEnd hook, or failing that the
         # reaper, decides when it is actually gone - and if the signal did not take, the avatar
         # should stay put rather than lie about it.
-        log.info("sent stop signal to %s (pid %d)", session_id, pid)
+        log.info("sent stop signal to %s (pid %s)", session_id, pid)
         return pid
 
     def _why_not_promptable(self, agent: Agent) -> str | None:
         reason = why_not_promptable(agent, self.config.control)
-        return reason or (ANSWER_IT_THERE if self.world.is_waiting(agent) else None)
+        return reason or (ANSWER_IT_THERE if self._is_waiting(agent) else None)
+
+    def _is_waiting(self, agent: Agent) -> bool:
+        """Also as its own terminal says: after a restart only that knows how many questions are open."""
+        status, _ = reported_status(self.config.control).get(agent.session_id, (None, None))
+        return status == "waiting" or self.world.is_waiting(agent)
 
     def prompt_agent(self, session_id: str, text: str) -> str:
         """Type a prompt into an agent's terminal. Returns the tmux pane it went to."""
         agent = self.world.agents.get(session_id)
         if agent is None:
             raise Refused("No such agent.", status=404)
-        if self.world.is_waiting(agent):
+        if self._is_waiting(agent):
             raise Refused(ANSWER_IT_THERE)
         pane = send_prompt(agent, text, self.config.control)
         # Deliberately no state change here. The agent's own hooks report that it started
-        # working, the same as if you had typed it - and if it was busy, Claude has queued
+        # working, the same as if you had typed it - and if it was busy, it has queued
         # the prompt and nothing should happen until it gets to it.
         log.info("sent a prompt to %s (pane %s)", session_id, pane)
         return pane
