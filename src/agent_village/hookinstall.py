@@ -1,4 +1,5 @@
-"""Register (and unregister) the village emitter in the live Claude Code and Cursor hook config.
+"""Register (and unregister) the village emitter in the live Claude Code and Cursor hook config, and
+the plugin that does the same job inside opencode.
 
 Three rules this module exists to enforce:
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from datetime import datetime
@@ -29,6 +31,8 @@ MARKER = "village-emit.sh"
 
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 CURSOR_HOOKS = Path.home() / ".cursor" / "hooks.json"
+#: opencode loads every folder in here as a plugin, so ours is linked in and no config file is touched.
+OPENCODE_PLUGINS = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "opencode" / "plugins"
 
 #: Claude Code events we listen to. All are safe: every entry is registered with `async: true`,
 #: so Claude Code neither waits for the hook nor reads its output as a decision.
@@ -153,6 +157,25 @@ def plan_cursor(config: dict[str, Any], script: Path, *, enable: bool = True) ->
     return out
 
 
+def link_opencode(plugins: Path, plugin: Path, *, enable: bool = True, dry_run: bool = False) -> str:
+    """Link the plugin into opencode's plugin folder, or take the link out again. Returns what was done."""
+    link = plugins / "agent-village"
+    if link.exists() and not link.is_symlink():
+        raise FileExistsError(f"{link} is not a link of ours; refusing to touch it")
+    if enable and link.is_symlink() and link.resolve() == plugin:
+        return f"already up to date ({link})"
+    if not enable and not link.is_symlink():
+        return f"already up to date ({plugins})"
+    if dry_run:
+        return f"would link {link} -> {plugin}" if enable else f"would remove {link}"
+    link.unlink(missing_ok=True)  # also one that points to an older checkout
+    if not enable:
+        return f"removed {link}"
+    plugins.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(plugin)
+    return f"linked {link} -> {plugin}"
+
+
 def _load(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -188,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cursor-hooks", type=Path, default=CURSOR_HOOKS)
     parser.add_argument("--skip-claude", action="store_true")
     parser.add_argument("--skip-cursor", action="store_true")
+    parser.add_argument("--opencode-plugins", type=Path, default=OPENCODE_PLUGINS)
+    parser.add_argument("--skip-opencode", action="store_true")
     parser.add_argument(
         "--script",
         type=Path,
@@ -231,6 +256,15 @@ def main(argv: list[str] | None = None) -> int:
         _write(path, merged)
         verb = "removed from" if args.uninstall else "installed into"
         print(f"{label}: {verb} {path}" + (f" (backup: {backup})" if backup else " (new file)"))
+
+    if not args.skip_opencode:
+        plugin = script.with_name("opencode")
+        try:
+            done = link_opencode(args.opencode_plugins, plugin, enable=enable, dry_run=args.dry_run)
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"opencode: {done}")
 
     if enable and not args.dry_run:
         print("\nHooks are observational only; no permission hook was touched.")
