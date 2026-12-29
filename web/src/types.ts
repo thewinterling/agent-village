@@ -3,7 +3,7 @@ export type AgentState =
   | "thinking"
   | "working"
   | "waiting"
-  | "blocked"
+  | "failed"
   | "compacting"
   | "done"
   | "sleeping"
@@ -97,15 +97,32 @@ export interface Agent {
   toolCount: number;
   waitingInferred: boolean;
   waitingReason: string | null;
-  needsAttention: boolean;
+  /** Finished or failed, and not opened since in any view. */
+  unread: boolean;
+  /** Why it waits or failed. Null in every other state. */
+  why: string | null;
+  group: GroupId;
   appearance: Appearance;
+}
+
+export type GroupId = "needs_you" | "working" | "idle" | "sleeping";
+
+/** A heading in the list, decided by the daemon so every view agrees. */
+export interface Group {
+  id: GroupId;
+  label: string;
+  /** The state whose colour the group wears. */
+  colourOf: AgentState;
+  count: number;
 }
 
 export interface WorldSnapshot {
   type: "world";
   updatedAt: string;
   now: string;
+  /** In the order to show them: by group, subagents right after their parent. */
   agents: Agent[];
+  groups: Group[];
   counts: Record<string, number>;
   stats?: {
     sessions: number;

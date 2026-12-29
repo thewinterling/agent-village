@@ -154,6 +154,16 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
         await hub.broadcast({"type": "world", **village.snapshot()})
         return JSONResponse({"ok": True, "dismissed": session_id})
 
+    @app.post("/api/agents/{session_id}/read")
+    async def read_agent(session_id: str, request: Request) -> JSONResponse:
+        try:
+            guard(request)
+            village.mark_read(session_id)
+        except Refused as refused:
+            return JSONResponse({"error": refused.reason}, status_code=refused.status)
+        await hub.broadcast({"type": "world", **village.snapshot()})
+        return JSONResponse({"ok": True, "read": session_id})
+
     @app.post("/api/agents/{session_id}/rename")
     async def rename_agent(session_id: str, request: Request) -> JSONResponse:
         try:

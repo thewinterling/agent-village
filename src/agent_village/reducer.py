@@ -7,7 +7,7 @@ One deliberate deviation from plan 0077. The plan sent every Claude `idle_prompt
 the park bench. That turned out to be wrong in practice: `idle_prompt` fires 60 seconds after a
 turn ends and means "you haven't looked at this yet", not "the agent is stuck". Routing it to the
 bench would have left the bench permanently full and the cafe empty, destroying exactly the
-signal the bench exists to give. It instead marks the agent as needing attention in the cafe,
+signal the bench exists to give. It instead leaves the agent unread in the cafe,
 while a real `PermissionRequest` still parks it on the bench.
 """
 
@@ -38,11 +38,6 @@ class ReducerConfig:
     #: is a permission hook we refuse to attach to, so silence is the only signal available.
     #: Deliberately generous: a false bench visit is worse than a late one.
     cursor_silence_waiting_s: float = 45.0
-    #: A tool that has been open this long is either genuinely slow or waiting on approval.
-    dangling_tool_s: float = 90.0
-    #: BLOCKED is a momentary condition; relax it so one failed grep doesn't leave a permanent
-    #: red avatar in the infirmary.
-    blocked_decay_s: float = 120.0
     #: Move finished agents out of the cafe so it doesn't fill up with the morning's sessions.
     #: They go to bed rather than home: a day's work stays on the map, just out of the way.
     done_to_hotel_s: float = 3600.0
@@ -67,6 +62,10 @@ _ACTIVITY_KINDS = frozenset(
         EventKind.COMPACT_END,
     }
 )
+
+
+#: States an agent is in once its turn is over.
+_FINISHED = frozenset({AgentState.DONE, AgentState.FAILED, AgentState.SLEEPING})
 
 
 def _remember(prompts: tuple[str, ...], text: str | None) -> tuple[str, ...]:
@@ -102,6 +101,11 @@ def _set_state(agent: Agent, state: AgentState, ts: datetime, **fields) -> Agent
         fields["state"] = state
         fields["state_since"] = ts
     return replace(agent, **fields)
+
+
+def _finish(agent: Agent, state: AgentState, ts: datetime, **fields) -> Agent:
+    """End the turn. A subagent reports to its parent, so there is nothing in it for you to read."""
+    return _set_state(agent, state, ts, unread=not agent.is_subagent, open_tools=(), current_tool=None, **fields)
 
 
 def _merge_context(agent: Agent, event: VillageEvent) -> Agent:
@@ -228,7 +232,7 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
 
         case EventKind.SESSION_RESUME:
             # Must not spawn a twin. The avatar simply walks back in.
-            agent = _set_state(agent, AgentState.DONE, ts, open_tools=(), current_tool=None)
+            agent = _set_state(agent, AgentState.DONE, ts, unread=False, open_tools=(), current_tool=None)
 
         case EventKind.SESSION_END:
             agent = _set_state(agent, AgentState.GONE, ts, waiting_reason=event.reason)
@@ -241,7 +245,7 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
                 last_prompt=event.text or agent.last_prompt,
                 recent_prompts=_remember(agent.recent_prompts, event.text),
                 turns=agent.turns + 1,
-                needs_attention=False,
+                unread=False,
             )
 
         case EventKind.THOUGHT:
@@ -264,8 +268,9 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             agent = _set_state(agent, _after_tool_state(agent), ts)
 
         case EventKind.TOOL_FAIL:
+            # Agents routinely recover from a failed call, so it only marks the tool history.
             agent = _close_tool(agent, event, ok=False)
-            agent = _set_state(agent, AgentState.BLOCKED, ts, waiting_reason=event.reason)
+            agent = _set_state(agent, _after_tool_state(agent), ts)
 
         case EventKind.FILE_EDIT:
             agent = _close_tool(agent, event, ok=True)
@@ -277,30 +282,30 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             agent = _set_state(agent, _after_tool_state(agent), ts, files_touched=files)
 
         case EventKind.NEEDS_INPUT:
-            agent = _set_state(
-                agent,
-                AgentState.WAITING,
-                ts,
-                waiting_inferred=False,
-                waiting_reason=event.reason,
-                last_assistant=event.text or agent.last_assistant,
-            )
+            # Claude repeats an unanswered request a few seconds later as a vaguer notification.
+            # Keep the first wording: it names the command.
+            repeat = agent.state is AgentState.WAITING and not agent.waiting_inferred and event.tool_name is None
+            if not repeat:
+                agent = _set_state(
+                    agent,
+                    AgentState.WAITING,
+                    ts,
+                    waiting_inferred=False,
+                    waiting_reason=event.reason,
+                    last_assistant=event.text or agent.last_assistant,
+                )
 
         case EventKind.COMPLETED:
-            agent = _set_state(agent, AgentState.DONE, ts, needs_attention=True, open_tools=(), current_tool=None)
+            # Arrives a minute after the turn ended. Only news if we missed that: otherwise it
+            # would hide a failure, or mark something unread that you have read since.
+            if agent.state not in _FINISHED:
+                agent = _finish(agent, AgentState.DONE, ts)
 
         case EventKind.TURN_END:
-            agent = _set_state(
-                agent,
-                AgentState.DONE,
-                ts,
-                last_assistant=event.text or agent.last_assistant,
-                open_tools=(),
-                current_tool=None,
-            )
+            agent = _finish(agent, AgentState.DONE, ts, last_assistant=event.text or agent.last_assistant)
 
         case EventKind.TURN_FAIL:
-            agent = _set_state(agent, AgentState.BLOCKED, ts, waiting_reason=event.reason, open_tools=())
+            agent = _finish(agent, AgentState.FAILED, ts, waiting_reason=event.reason)
 
         case EventKind.COMPACT_START:
             agent = _set_state(agent, AgentState.COMPACTING, ts)
@@ -382,21 +387,9 @@ def _tick_agent(agent: Agent, now: datetime, config: ReducerConfig) -> Agent:
         return agent
 
     silent_s = (now - agent.last_event_at).total_seconds()
-    state_age_s = (now - agent.state_since).total_seconds()
 
     if silent_s > config.stale_to_gone_s:
         return _set_state(agent, AgentState.GONE, now, waiting_reason="stale")
-
-    if agent.state is AgentState.WORKING and agent.open_tools:
-        oldest = min(call.started_at for call in agent.open_tools)
-        if (now - oldest).total_seconds() > config.dangling_tool_s:
-            return _set_state(
-                agent,
-                AgentState.WAITING,
-                now,
-                waiting_inferred=True,
-                waiting_reason="tool_dangling",
-            )
 
     # Cursor cannot tell us it is waiting, so mid-turn silence is the only clue. `WORKING`
     # counts as mid-turn here too: with no tool-start events a busy Cursor agent now sits in
@@ -414,12 +407,11 @@ def _tick_agent(agent: Agent, now: datetime, config: ReducerConfig) -> Agent:
             waiting_reason="cursor_silence",
         )
 
-    if agent.state is AgentState.BLOCKED and state_age_s > config.blocked_decay_s:
-        return _set_state(agent, AgentState.DONE, now)
-
     # The cafe is the only way into the hotel. Nothing checks in straight from the workshop or
     # the bench: turning in is something you do after you have finished, not instead of it.
-    if agent.state is AgentState.DONE and silent_s > config.done_to_hotel_s:
+    # A failure stays put until you have read it: asleep, it would look like any other session.
+    finished = agent.state is AgentState.DONE or (agent.state is AgentState.FAILED and not agent.unread)
+    if finished and silent_s > config.done_to_hotel_s:
         return _set_state(agent, AgentState.SLEEPING, now, waiting_reason="turned_in")
 
     return agent

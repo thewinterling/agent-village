@@ -2,7 +2,7 @@
 
 import type { Agent, AgentDetail, UsageBucket, UsageSeries, WorldSnapshot } from "./types";
 import { stateColourCss } from "./avatars";
-import { dismissAgent, promptAgent, renameAgent, stopAgent } from "./control";
+import { dismissAgent, markRead, promptAgent, renameAgent, stopAgent } from "./control";
 
 /** Bar geometry, kept in step with the `#scrubber i` rule in index.html. */
 const BAR_W = 10;
@@ -66,9 +66,6 @@ export function hoverPosition(
   };
 }
 
-/** Most urgent first. Shared by the counters and the list view. */
-export const STATE_ORDER = ["waiting", "blocked", "working", "thinking", "compacting", "done", "sleeping"] as const;
-
 export const esc = (v: unknown): string =>
   String(v ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
@@ -101,12 +98,16 @@ export class Hud {
   /** The subset currently drawn on the strip, oldest first, indexed by `data-tick`. */
   private shown: UsageBucket[] = [];
   selected: string | null = null;
+  /** What became of the last prompt sent from this drawer, kept across refreshes. */
+  private promptNote = "";
 
   constructor(private readonly onClose: () => void) {
     document.getElementById("drawer-close")?.addEventListener("click", () => this.closeDrawer());
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") this.closeDrawer();
     });
+
+    setInterval(() => void this.refreshDrawer(), 3000);
 
     // Delegated, because the bars are replaced wholesale every refresh.
     this.scrubber.addEventListener("pointermove", (e) => {
@@ -133,7 +134,8 @@ export class Hud {
       <div class="hv-name">${esc(agent.name)}</div>
       ${agent.subtitle ? `<div class="hv-sub">${esc(agent.subtitle)}</div>` : ""}
       <div class="hv-state" style="color:${colour}">
-        ${esc(agent.state)}${guess} &middot; ${dur(agent.stateAgeS)}
+        ${esc(agent.state)}${guess} &middot; ${dur(agent.stateAgeS)}${agent.unread ? " &middot; unread" : ""}
+        ${agent.why ? `<div>${esc(agent.why)}</div>` : ""}
       </div>
       <dl>
         ${tool ? `<dt>tool</dt><dd>${esc(tool)}${detail ? ` <span class="dim">${esc(detail).slice(0, 60)}</span>` : ""}</dd>` : ""}
@@ -159,16 +161,44 @@ export class Hud {
 
   async openDrawer(sessionId: string): Promise<void> {
     this.selected = sessionId;
+    this.promptNote = "";
     this.drawer.classList.add("open");
-    const body = document.getElementById("drawer-body")!;
-    body.innerHTML = '<div class="dim">loading&hellip;</div>';
+    document.getElementById("drawer-body")!.innerHTML = '<div class="dim">loading&hellip;</div>';
+    // Failing only leaves it unread, and the next world frame tries again.
+    markRead(sessionId).catch(() => {});
+    await this.renderDrawer(sessionId);
+  }
 
+  /** Keep the open drawer current without pulling it out from under whoever is using it. */
+  private async refreshDrawer(): Promise<void> {
+    if (!this.selected || document.hidden || this.drawerBusy()) return;
+    await this.renderDrawer(this.selected);
+  }
+
+  /** Renaming, confirming, sending or selecting text: a redraw now would throw that away. */
+  private drawerBusy(): boolean {
+    const body = document.getElementById("drawer-body")!;
+    const picked = document.getSelection();
+    return (
+      body.querySelector("#rename-input, .armed, #prompt-send:disabled") !== null ||
+      Boolean(picked && !picked.isCollapsed && body.contains(picked.anchorNode))
+    );
+  }
+
+  private async renderDrawer(sessionId: string): Promise<void> {
+    const body = document.getElementById("drawer-body")!;
     const response = await fetch(`/api/agents/${encodeURIComponent(sessionId)}`);
-    if (!response.ok) {
+    const a: AgentDetail | null = response.ok ? await response.json() : null;
+    // Another agent may have been opened, or a rename begun, while this was on its way.
+    if (this.selected !== sessionId || this.drawerBusy()) return;
+    if (!a) {
       body.innerHTML = '<div class="dim">that agent has left the village.</div>';
       return;
     }
-    const a: AgentDetail = await response.json();
+    const scroll = body.scrollTop;
+    const focused = body.contains(document.activeElement) ? document.activeElement!.id : "";
+    const draft = document.getElementById("prompt-text") as HTMLTextAreaElement | null;
+    const typed = draft && { text: draft.value, from: draft.selectionStart, to: draft.selectionEnd };
 
     body.innerHTML = `
       <h2 id="drawer-name"><span>${esc(a.name)}</span><button class="rename" id="rename" title="rename">&#9998;</button></h2>
@@ -182,6 +212,7 @@ export class Hud {
         ${a.isSubagent ? `<span class="chip">subagent${a.agentType ? `: ${esc(a.agentType)}` : ""}</span>` : ""}
         ${a.isBackground ? '<span class="chip">background</span>' : ""}
       </div>
+      ${a.why ? `<div class="why" style="color:${stateColourCss(a.state)}">${esc(a.why)}</div>` : ""}
 
       ${a.prLinks.length ? section(`merge requests (${a.prLinks.length})`, `<ul class="mrs">${a.prLinks
         .map((p) => `
@@ -206,7 +237,7 @@ export class Hud {
             <textarea id="prompt-text" rows="2" placeholder="type a prompt for this agent&hellip;"></textarea>
             <button id="prompt-send">send</button>
           </div>
-          <div class="dim act-note" id="prompt-note">Typed straight into the agent's terminal. If it is busy, the prompt waits its turn.</div>`
+          <div class="dim act-note" id="prompt-note">${esc(this.promptNote || "Typed straight into the agent's terminal. If it is busy, the prompt waits its turn.")}</div>`
         : `<div class="dim">${esc(a.promptBlockedReason ?? "This agent cannot be prompted from here.")}</div>`)}
 
       ${section("where", `
@@ -249,7 +280,7 @@ export class Hud {
       ${section("when you are done with it", `
         <div class="actions">
           <button id="act-stop" class="danger"${a.canStop ? "" : " disabled"}>stop agent</button>
-          <button id="act-dismiss">dismiss avatar</button>
+          <button id="act-dismiss">dismiss</button>
         </div>
         <div class="dim act-note" id="act-note">${
           a.canStop
@@ -268,6 +299,14 @@ export class Hud {
     this.wirePrompt(a);
     this.wireAction("act-stop", a, "stop this agent?", () => stopAgent(a.sessionId), "signal sent");
     this.wireAction("act-dismiss", a, "remove from view?", () => dismissAgent(a.sessionId), "dismissed");
+
+    const box = document.getElementById("prompt-text") as HTMLTextAreaElement | null;
+    if (box && typed) {
+      box.value = typed.text;
+      box.setSelectionRange(typed.from, typed.to);
+    }
+    if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+    body.scrollTop = scroll;
   }
 
   /**
@@ -326,10 +365,11 @@ export class Hud {
       try {
         await promptAgent(agent.sessionId, text);
         box.value = "";
-        if (note) note.textContent = "Sent. The agent picks it up when it next reads its input.";
+        this.promptNote = "Sent. The agent picks it up when it next reads its input.";
       } catch (error) {
-        if (note) note.textContent = error instanceof Error ? error.message : "could not send that";
+        this.promptNote = error instanceof Error ? error.message : "could not send that";
       }
+      if (note) note.textContent = this.promptNote;
       button.disabled = false;
       button.textContent = "send";
     };
@@ -398,12 +438,12 @@ export class Hud {
   }
 
   updateChrome(world: WorldSnapshot): void {
-    this.counts.innerHTML = STATE_ORDER
-      .filter((s) => world.counts[s])
+    this.counts.innerHTML = world.groups
+      .filter((g) => g.count)
       .map(
-        (s) =>
-          `<span class="pill" style="border-color:${stateColourCss(s)}">
-             <i style="background:${stateColourCss(s)}"></i>${s}<b>${world.counts[s]}</b>
+        (g) =>
+          `<span class="pill" style="border-color:${stateColourCss(g.colourOf)}">
+             <i style="background:${stateColourCss(g.colourOf)}"></i>${esc(g.label)}<b>${g.count}</b>
            </span>`,
       )
       .join("");

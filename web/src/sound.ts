@@ -1,8 +1,8 @@
 /**
  * Audio cues, synthesised rather than shipped as assets.
  *
- * Only two events are worth interrupting someone for: an agent sitting down on the bench, and
- * an agent landing in the infirmary. Everything else stays silent on purpose - a village that
+ * Only one thing is worth interrupting someone for: an agent that starts needing you. It has a
+ * sound of its own when that is because the turn failed. Everything else stays silent on purpose - a village that
  * chimes constantly gets muted, and then it chimes for nothing.
  */
 

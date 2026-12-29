@@ -7,12 +7,16 @@ Each agent is an avatar in an isometric 3D village. Where it stands tells you wh
 | Zone       | State                 | Meaning                                              |
 | ---------- | --------------------- | ---------------------------------------------------- |
 | Workshop   | `thinking`, `working` | Busy. Nothing needed from you.                       |
-| Park bench | `waiting`             | **Blocked on you** - a permission prompt or question. |
-| Infirmary  | `blocked`             | A tool call failed.                                  |
+| Park bench | `waiting`             | **Needs your answer** - a permission prompt or question. |
+| Infirmary  | `failed`              | The turn ended in an error. Stays until you read it. |
 | Library    | `compacting`          | Compacting its context.                              |
 | Cafe       | `done`                | Finished its turn.                                   |
 | Hotel      | `sleeping`            | Finished over an hour ago. The day's work, parked.   |
 | Front door | `spawning`, `gone`    | Arriving or leaving.                                 |
+
+Every view sorts agents into the same groups: **Needs you** (waiting, or finished or failed and
+still unread), **Working**, **Idle** and **Sleeping**. Opening an agent in any view marks it read
+in all of them. Subagents are folded into their parent.
 
 Hover an avatar for a summary card; click for the full drawer (prompt, recent tools, token
 spend, and a `claude --resume` command you can copy).
@@ -43,7 +47,8 @@ and offers the same actions:
 
 `↑↓`/`jk` pick the agent whose chat the details pane shows. `enter` moves into the pane, where
 `↑↓` scroll and `PgUp`/`PgDn` page; `esc` or `←` goes back to the list. `p` sends a prompt,
-`r` renames, `s` stops, `d` dismisses, `q` quits.
+`r` renames, `s` stops, `d` dismisses, `q` quits. `space` unfolds an agent's subagents and `z`
+the sleeping group.
 
 ### Keeping it up
 
@@ -81,6 +86,11 @@ village registers on none of them, and `hookinstall.py` raises if anyone adds on
 
 Hooks apply to sessions started after the install. Restart Cursor and any running `claude` to
 pick them up.
+
+## Prompting agents
+
+A prompt is typed into the agent's tmux pane. It is refused while the agent is `waiting`: typing
+`1` at a permission prompt approves it.
 
 ## Stopping and dismissing agents
 
@@ -172,8 +182,8 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 258 tests
-cd web && npx vitest run  # 98 tests
+.venv/bin/pytest          # 328 tests
+cd web && npx vitest run  # 110 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs both suites plus the web build, the pre-commit hooks

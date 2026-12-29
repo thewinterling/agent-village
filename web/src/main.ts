@@ -4,10 +4,11 @@ import * as THREE from "three";
 
 import { createAvatar, createPlumbob, stepAvatar, updateAvatar, type Avatar } from "./avatars";
 import { Hud } from "./hud";
-import { renderList } from "./list";
+import { markRead } from "./control";
+import { renderList, type Unfolded } from "./list";
 import { connect } from "./net";
 import { Chime } from "./sound";
-import type { Agent, AgentState, WorldSnapshot } from "./types";
+import type { Agent, GroupId, WorldSnapshot } from "./types";
 import { createStage } from "./world";
 import { ZoneInfo } from "./zoneinfo";
 import { routeTo } from "./paths";
@@ -22,7 +23,7 @@ const plumbob = createPlumbob();
 stage.scene.add(plumbob);
 
 const avatars = new Map<string, Avatar>();
-const previousState = new Map<string, AgentState>();
+const previousGroup = new Map<string, GroupId>();
 const seats = new Map<string, Seat>();
 /** New arrivals walk in through the front door rather than materialising mid-room. */
 const SPAWN = { x: 0, z: 19 };
@@ -37,6 +38,12 @@ const hud = new Hud(() => {
 const listEl = document.getElementById("list")!;
 const viewToggle = document.getElementById("view-toggle")!;
 
+const unfolded: Unfolded = { parents: new Set(), sleeping: false };
+
+function drawList(): void {
+  if (latest && listShown()) renderList(listEl, latest.agents, latest.groups, unfolded, hud.selected);
+}
+
 function showList(on: boolean): void {
   document.body.classList.toggle("list", on);
   viewToggle.textContent = on ? "village view" : "list view";
@@ -45,7 +52,7 @@ function showList(on: boolean): void {
   } catch {
     // Private windows can refuse storage; the choice just will not survive a reload.
   }
-  if (on && latest) renderList(listEl, latest.agents, hud.selected);
+  drawList();
 }
 
 const listShown = (): boolean => document.body.classList.contains("list");
@@ -53,8 +60,16 @@ const listShown = (): boolean => document.body.classList.contains("list");
 viewToggle.addEventListener("click", () => showList(!listShown()));
 listEl.addEventListener("click", (e) => {
   const target = e.target as HTMLElement;
+  if (target.closest("[data-sleeping]")) {
+    unfolded.sleeping = !unfolded.sleeping;
+    return drawList();
+  }
   const id = target.closest("tr")?.dataset.id;
   if (!id) return;
+  if (target.closest("[data-fold]")) {
+    if (!unfolded.parents.delete(id)) unfolded.parents.add(id);
+    return drawList();
+  }
   const opened = hud.openDrawer(id);
   if (target.closest("[data-rename]")) void opened.then(() => hud.startRename());
 });
@@ -148,12 +163,17 @@ function onWorld(world: WorldSnapshot): void {
       stage.scene.add(avatar.group);
     }
 
-    const before = previousState.get(agent.sessionId);
-    if (before !== agent.state) {
-      if (agent.state === "waiting" && !agent.waitingInferred) chime.bench();
-      if (agent.state === "blocked") chime.trouble();
-      previousState.set(agent.sessionId, agent.state);
+    const watching = hud.selected === agent.sessionId && document.hasFocus();
+    if (watching && agent.unread) markRead(agent.sessionId).catch(() => {}); // the next frame retries
+    // Once when an agent starts needing you. A parent already speaks for its subagents, and a
+    // guess is not worth a sound.
+    const before = previousGroup.get(agent.sessionId);
+    const calls = before !== agent.group && agent.group === "needs_you";
+    if (calls && !watching && !agent.isSubagent && !agent.waitingInferred) {
+      if (agent.state === "failed") chime.trouble();
+      else chime.bench();
     }
+    previousGroup.set(agent.sessionId, agent.group);
 
     updateAvatar(avatar, agent, target);
   }
@@ -162,12 +182,12 @@ function onWorld(world: WorldSnapshot): void {
     if (seen.has(id)) continue;
     stage.scene.remove(avatar.group);
     avatars.delete(id);
-    previousState.delete(id);
+    previousGroup.delete(id);
     if (hud.selected === id) hud.closeDrawer();
   }
 
   hud.updateChrome(world);
-  if (listShown()) renderList(listEl, world.agents, hud.selected);
+  drawList();
 }
 
 connect(onWorld, (live) => {

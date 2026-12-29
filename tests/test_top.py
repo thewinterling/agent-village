@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -16,10 +17,10 @@ from agent_village.top import (
     detail_lines,
     fit,
     format_row,
-    order,
     row_cells,
     stats_line,
     usage_caption,
+    visible_rows,
     xterm256,
 )
 
@@ -28,14 +29,33 @@ def agent(sid: str, state: str, age: float = 1, **extra) -> dict:
     return {"sessionId": sid, "state": state, "stateAgeS": age, "name": sid, **extra}
 
 
-class TestOrder:
-    def test_the_states_that_need_you_come_first(self):
-        ids = [a["sessionId"] for a in order([agent("s", "sleeping"), agent("w", "working"), agent("q", "waiting")])]
-        assert ids == ["q", "w", "s"]
+def group(gid: str, count: int) -> dict:
+    return {"id": gid, "label": gid.title(), "colourOf": "done", "count": count}
 
-    def test_unlisted_states_go_last_and_the_longest_waiting_leads(self):
-        ids = [a["sessionId"] for a in order([agent("g", "gone"), agent("new", "done", 5), agent("old", "done", 50)])]
-        assert ids == ["old", "new", "g"]
+
+class TestVisibleRows:
+    """The daemon's groups and order, with the quiet parts folded away. Same as the web list."""
+
+    AGENTS = (
+        agent("asks", "waiting", group="needs_you"),
+        agent("busy", "working", group="working"),
+        agent("helper", "working", group="working", parentSessionId="busy"),
+        agent("old", "sleeping", group="sleeping"),
+    )
+    GROUPS = (group("needs_you", 1), group("working", 1), group("idle", 0), group("sleeping", 1))
+
+    def shown(self, **folding) -> list[str]:
+        return [r.get("label") or r["sessionId"] for r in visible_rows(self.AGENTS, self.GROUPS, **folding)]
+
+    def test_subagents_and_sleeping_agents_are_folded_and_empty_groups_left_out(self):
+        assert self.shown() == ["Needs_You", "asks", "Working", "busy", "Sleeping"]
+
+    def test_unfolded_a_subagent_follows_its_parent(self):
+        rows = self.shown(expanded={"busy"}, sleeping_open=True)
+        assert rows == ["Needs_You", "asks", "Working", "busy", "helper", "Sleeping", "old"]
+
+    def test_the_selected_agent_stays_on_screen_in_a_folded_group(self):
+        assert self.shown(selected="old")[-1] == "old"
 
 
 class TestRows:
@@ -123,6 +143,20 @@ class TestDetail:
         assert "  09:41 · 4 tool calls" in text
         assert "  claude --resume s" in text
 
+    def test_turn_times_are_local(self, monkeypatch):
+        monkeypatch.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        try:
+            lines = detail_lines({"sessionId": "s", "narrative": [{"ask": "x", "at": "2026-12-29T21:23:16+00:00"}]}, 60)
+        finally:
+            monkeypatch.undo()
+            time.tzset()
+        assert ("dim", "  22:23") in lines
+
+    def test_it_says_why_an_agent_waits(self):
+        lines = detail_lines({"sessionId": "s", "state": "waiting", "why": "Permission to run Bash: make"}, 60)
+        assert ("state", "Permission to run Bash: make") in lines
+
     def test_nothing_is_wider_than_the_pane(self):
         lines = detail_lines({"sessionId": "s", "name": "n " * 80, "narrative": [{"ask": "word " * 100}]}, 30)
         assert all(len(t) <= 30 for _, t in lines)
@@ -203,3 +237,12 @@ class TestNavigation:
     def test_paging_only_scrolls_inside_the_chat(self, screen):
         screen.handle(top.curses.KEY_NPAGE)
         assert screen.detail_scroll == 0
+
+    def test_moving_into_an_unread_agent_marks_it_read_but_selecting_it_does_not(self, screen):
+        sent = []
+        screen.act = lambda action, payload=None, done="": sent.append((screen.selected, action))
+        screen.agents[1]["unread"] = True
+        screen.handle(top.curses.KEY_DOWN)
+        assert sent == []
+        screen.handle("\n")
+        assert sent == [("b", "read")]

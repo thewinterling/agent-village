@@ -4,7 +4,7 @@
  * Kept free of three.js so the placement rules - the part that is actually easy to get wrong -
  * can be unit tested without a renderer.
  *
- * Layout rule from plan 0077: the park (waiting) and the infirmary (blocked) sit front and
+ * Layout rule from plan 0077: the park (waiting) and the infirmary (failed) sit front and
  * centre in the default camera frame. Noticing those two states without hunting is the entire
  * point of the thing.
  *
@@ -13,6 +13,7 @@
  * swallowed the whole eastern half of it, so an avatar crossing the village disappeared.
  */
 
+import stateColours from "../../src/agent_village/state_colours.json";
 import type { Agent, AgentState } from "./types";
 
 export type ZoneId = "workshop" | "park" | "cafe" | "infirmary" | "library" | "hotel" | "door";
@@ -100,8 +101,8 @@ export const ZONES: Record<ZoneId, Zone> = {
     arrangement: "grid",
     backWall: 3.0,
     info:
-      "A tool call or a turn failed. Usually momentary - the agent recovers by itself, and " +
-      "the state clears after 2 minutes so one failed grep does not leave a red avatar here.",
+      "The turn ended in an error and the agent has stopped. It stays here until you have " +
+      "read it. A single failed tool call does not count: agents recover from those.",
   },
   library: {
     id: "library",
@@ -143,7 +144,7 @@ const STATE_ZONE: Record<AgentState, ZoneId> = {
   thinking: "workshop",
   working: "workshop",
   waiting: "park",
-  blocked: "infirmary",
+  failed: "infirmary",
   compacting: "library",
   done: "cafe",
   sleeping: "hotel",
@@ -488,15 +489,6 @@ function stableSort(agents: Agent[]): Agent[] {
 }
 
 /** Colour per state, shared by the avatar tint, the HUD pills and the table. */
-export const STATE_COLOUR: Record<AgentState, number> = {
-  spawning: 0xc3cad8,
-  thinking: 0xb0b4ff,
-  working: 0x8fc4ff,
-  waiting: 0xffd089,
-  blocked: 0xff9aa2,
-  compacting: 0xd2a8ff,
-  done: 0x87e6b0,
-  // Deliberately the dimmest of the live states. Nothing here wants your attention.
-  sleeping: 0x7e86b5,
-  gone: 0x6a7183,
-};
+export const STATE_COLOUR = Object.fromEntries(
+  Object.entries(stateColours).map(([state, colour]) => [state, parseInt(colour.slice(1), 16)]),
+) as Record<AgentState, number>;

@@ -16,26 +16,19 @@ import textwrap
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
+from collections.abc import Container, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
-#: Most urgent first. Kept in step with `STATE_ORDER` in web/src/hud.ts.
-STATE_ORDER = ("waiting", "blocked", "working", "thinking", "compacting", "done", "sleeping")
-
-#: Kept in step with `STATE_COLOUR` in web/src/zones.ts.
+#: The one copy of the colours, shared with the web build.
 STATE_COLOUR = {
-    "spawning": 0xC3CAD8,
-    "thinking": 0xB0B4FF,
-    "working": 0x8FC4FF,
-    "waiting": 0xFFD089,
-    "blocked": 0xFF9AA2,
-    "compacting": 0xD2A8FF,
-    "done": 0x87E6B0,
-    "sleeping": 0x7E86B5,
-    "gone": 0x6A7183,
+    state: int(colour[1:], 16)
+    for state, colour in json.loads(Path(__file__).with_name("state_colours.json").read_text(encoding="utf-8")).items()
 }
 
-ACTION_KEYS = "p prompt  r rename  s stop  d dismiss  q quit"
+ACTION_KEYS = "space subagents  z sleeping  p prompt  r rename  s stop  d dismiss  q quit"
 #: The key hint per focus: the list picks whose chat the details pane shows, enter moves into it.
 KEYS = {
     False: "↑↓ select  enter read chat  " + ACTION_KEYS,
@@ -85,7 +78,11 @@ class Daemon:
             # No Origin header: the daemon reads that as a non-browser client, which this is.
             headers={"content-type": "application/json", "x-village-token": self._token},
         )
-        return self._call(request)
+        try:
+            return self._call(request)
+        except RuntimeError:
+            self._token = None  # a restarted daemon has a new one; the next attempt fetches it
+            raise
 
     def act(self, session_id: str, action: str, payload: dict | None = None) -> Any:
         return self.post(f"/api/agents/{urllib.request.quote(session_id, safe='')}/{action}", payload)
@@ -97,14 +94,35 @@ class Daemon:
 # -- what goes on screen, kept free of curses so it can be tested ---------------------------
 
 
-def order(agents: list[dict]) -> list[dict]:
-    """Most urgent state first, then whoever has been in it longest. Same as the web list."""
+def visible_rows(
+    agents: Sequence[dict],
+    groups: Sequence[dict],
+    expanded: Container[str] = (),
+    sleeping_open: bool = False,
+    selected: str | None = None,
+) -> list[dict]:
+    """The rows of the list: a group (it has a `label`) followed by its agents, in the daemon's order.
 
-    def rank(agent: dict) -> int:
-        state = agent.get("state")
-        return STATE_ORDER.index(state) if state in STATE_ORDER else len(STATE_ORDER)
+    Subagents are folded into their parent and the sleeping group is collapsed until opened.
+    The selected agent is always there, so reading a result cannot make its row vanish.
+    """
+    ids = {a["sessionId"] for a in agents}
 
-    return sorted(agents, key=lambda a: (rank(a), -float(a.get("stateAgeS") or 0)))
+    def shown(agent: dict) -> bool:
+        if agent["sessionId"] == selected:
+            return True
+        parent = agent.get("parentSessionId")
+        if parent in ids and parent not in expanded:
+            return False
+        return sleeping_open or agent.get("group") != "sleeping"
+
+    rows: list[dict] = []
+    for group in groups:
+        if group["count"]:
+            rows.append(group)
+            rows += [a for a in agents if a.get("group") == group["id"] and shown(a)]
+    known = {g["id"] for g in groups}
+    return rows + [a for a in agents if a.get("group") not in known]
 
 
 def dur(seconds: float) -> str:
@@ -189,9 +207,10 @@ def column_widths(total: int) -> list[int]:
     return [w or max(12, total - fixed) for _, w in COLUMNS]
 
 
-def row_cells(agent: dict, now: datetime | None = None) -> list[str]:
+def row_cells(agent: dict, now: datetime | None = None, subagents: int = 0) -> list[str]:
     state = agent.get("state", "") + ("?" if agent.get("waitingInferred") else "")
-    name = ("↳ " if agent.get("isSubagent") else "") + (agent.get("name") or agent.get("sessionId", ""))
+    mark = "● " if agent.get("unread") else "↳ " if agent.get("isSubagent") else ""
+    name = mark + (f"+{subagents} " if subagents else "") + (agent.get("name") or agent.get("sessionId", ""))
     repo = agent.get("repo") or ""
     if agent.get("gitBranch"):
         repo = f"{repo}:{agent['gitBranch']}" if repo else agent["gitBranch"]
@@ -228,6 +247,8 @@ def detail_lines(d: dict, width: int) -> list[tuple[str, str]]:
     if d.get("isSubagent"):
         chips.append(f"subagent: {d['agentType']}" if d.get("agentType") else "subagent")
     out.append(("state", "  ".join(chips)))
+    if d.get("why"):
+        para(d["why"], "state")
 
     if d.get("prLinks"):
         out += [("", ""), ("head", f"MERGE REQUESTS ({len(d['prLinks'])})")]
@@ -241,7 +262,7 @@ def detail_lines(d: dict, width: int) -> list[tuple[str, str]]:
             para(turn.get("ask") or "", "", "▸ ")
             para(turn.get("outcome") or "still working on it…", "dim" if not turn.get("outcome") else "", "  ")
             meta = [
-                turn["at"][11:16] if turn.get("at") else "",
+                datetime.fromisoformat(turn["at"]).astimezone().strftime("%H:%M") if turn.get("at") else "",
                 f"{turn['toolCalls']} tool calls" if turn.get("toolCalls") else "",
             ]
             if any(meta):
@@ -276,11 +297,15 @@ def xterm256(rgb: int) -> int:
 
 
 class Top:
+    #: Parents whose subagents are unfolded, and whether the sleeping group is.
+    expanded: frozenset[str] = frozenset()
+    sleeping_open = False
+    groups: Sequence[dict] = ()
+
     def __init__(self, screen: curses.window, daemon: Daemon) -> None:
         self.screen = screen
         self.daemon = daemon
         self.agents: list[dict] = []
-        self.counts: dict[str, int] = {}
         self.stats: dict = {}
         self.usage: dict = {}
         self.selected: str | None = None
@@ -318,14 +343,14 @@ class Top:
             self._next_poll = now + POLL_S
             try:
                 world = self.daemon.get("/api/world")
-                self.agents = order(world.get("agents") or [])
-                self.counts = world.get("counts") or {}
+                self.agents = world.get("agents") or []
+                self.groups = world.get("groups") or []
                 self.stats = world.get("stats") or {}
                 self.status = "live"
             except RuntimeError as error:
                 self.status = str(error)
-            ids = [a["sessionId"] for a in self.agents]
-            if self.selected not in ids:
+            if self.current() is None:
+                ids = self.visible_ids()
                 self.selected = ids[0] if ids else None
         if now >= self._next_usage:
             self._next_usage = now + USAGE_POLL_S
@@ -339,6 +364,12 @@ class Top:
                 self.detail = self.daemon.detail(self.selected)
             except RuntimeError as error:
                 self.detail = {"sessionId": self.selected, "name": "(unavailable)", "subtitle": str(error)}
+
+    def rows(self) -> list[dict]:
+        return visible_rows(self.agents, self.groups, self.expanded, self.sleeping_open, self.selected)
+
+    def visible_ids(self) -> list[str]:
+        return [r["sessionId"] for r in self.rows() if "sessionId" in r]
 
     def current(self) -> dict | None:
         return next((a for a in self.agents if a["sessionId"] == self.selected), None)
@@ -372,10 +403,10 @@ class Top:
         s = self.screen
         s.addstr(0, 0, " Agent Village ", curses.A_BOLD | curses.A_REVERSE)
         x = 16
-        for state in STATE_ORDER:
-            if self.counts.get(state) and x < width - 20:
-                label = f" ● {state} {self.counts[state]} "
-                s.addstr(0, x, label, self.colour.get(state, 0))
+        for group in self.groups:
+            if group["count"] and x < width - 20:
+                label = f" ● {group['label']} {group['count']} "
+                s.addstr(0, x, label, self.colour.get(group["colourOf"], 0))
                 x += len(label)
         status = f" {self.status} "
         live = self.status == "live"
@@ -383,7 +414,7 @@ class Top:
             0,
             max(x, width - len(status) - 1),
             fit(status, width - x - 1),
-            self.colour["done" if live else "blocked"] if self.colour else 0,
+            self.colour["done" if live else "failed"] if self.colour else 0,
         )
 
     def _footer(self, y: int, width: int, h: int) -> None:
@@ -415,12 +446,18 @@ class Top:
         if not self.agents:
             s.addstr(y + 1, x, fit("nobody in the village.", w), self.colour.get("dim", 0))
             return
-        ids = [a["sessionId"] for a in self.agents]
-        at = ids.index(self.selected) if self.selected in ids else 0
-        top = max(0, min(at - rows // 2, len(ids) - rows))
+        lines = self.rows()
+        at = next((i for i, r in enumerate(lines) if r.get("sessionId") == self.selected), 0)
+        top = max(0, min(at - rows // 2, len(lines) - rows))
         now = datetime.now(UTC)
-        for i, agent in enumerate(self.agents[top : top + rows]):
-            line = format_row(row_cells(agent, now), widths)
+        subagents = Counter(a.get("parentSessionId") for a in self.agents)
+        for i, agent in enumerate(lines[top : top + rows]):
+            if "label" in agent:
+                folded = "  (z to show)" if agent["id"] == "sleeping" and not self.sleeping_open else ""
+                title = f"{agent['label']} {agent['count']}{folded}"
+                s.addstr(y + 1 + i, x, fit(title, w), curses.A_BOLD | self.colour.get(agent["colourOf"], 0))
+                continue
+            line = format_row(row_cells(agent, now, subagents[agent["sessionId"]]), widths)
             chosen = agent["sessionId"] == self.selected
             attr = curses.A_REVERSE if chosen else 0
             s.addstr(y + 1 + i, x, line, attr)
@@ -489,7 +526,15 @@ class Top:
 
     def handle(self, key: int | str) -> bool:
         """One keypress. False means quit."""
-        ids = [a["sessionId"] for a in self.agents]
+        going = self._handle(key)
+        # A key pressed inside the pane means you are looking at it. Being on screen does not.
+        agent = self.current()
+        if going and self.focus_detail and agent and agent.get("unread"):
+            self.act("read", done=self.note)
+        return going
+
+    def _handle(self, key: int | str) -> bool:
+        ids = self.visible_ids()
         at = ids.index(self.selected) if self.selected in ids else 0
         agent = self.current()
         self.note = ""
@@ -521,6 +566,10 @@ class Top:
                 self._select(ids, 0)
             case curses.KEY_END | "G":
                 self._select(ids, len(ids) - 1)
+            case " " if agent:
+                self.expanded ^= {agent.get("parentSessionId") or agent["sessionId"]}
+            case "z":
+                self.sleeping_open = not self.sleeping_open
             case "p" if agent:
                 text = self.ask(f"prompt {fit(agent['name'], 30).rstrip()} > ")
                 if text and text.strip():

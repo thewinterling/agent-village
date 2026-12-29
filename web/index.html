@@ -167,6 +167,13 @@
       #list tbody tr { cursor: pointer; }
       #list tbody tr:hover, #list tr.sel { background: #1b2029; }
       #list > p { padding: 12px; }
+      #list tr.group { cursor: default; }
+      #list tr.group th { position: static; padding-top: 16px; }
+      #list .unread { color: #87e6b0; }
+      .fold { cursor: pointer; background: none; border: 1px solid var(--line); border-radius: 999px;
+        color: var(--dim); font: inherit; font-size: 11px; padding: 0 7px; margin-left: 4px; }
+      .fold:hover, .fold:focus-visible { color: var(--fg); }
+      .why { font-size: 13px; margin-top: 10px; overflow-wrap: anywhere; }
       .rename { cursor: pointer; background: none; border: none; color: var(--dim); font-size: 13px;
         padding: 0 4px; margin-left: 4px; vertical-align: baseline; }
       .rename:hover, .rename:focus-visible { color: var(--fg); }

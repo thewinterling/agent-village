@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_village.control import Refused
 from agent_village.daemon import Village, VillageConfig
 from agent_village.models import AgentState, Source
 from agent_village.reaper import ReaperConfig, dead_sessions
@@ -98,10 +99,10 @@ class TestPollLoop:
         assert village.poll_once(at(1)) is False
 
     def test_time_passing_alone_moves_an_agent_to_the_bench(self, village):
-        drop(village.config.spool_dir, claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t1"))
+        drop(village.config.spool_dir, cursor_line("beforeSubmitPrompt", at(0), prompt="go"))
         village.poll_once(at(1))
         village.poll_once(at(500))
-        agent = village.world.agents["sess-claude"]
+        agent = village.world.agents["conv-cursor"]
         assert agent.state is AgentState.WAITING
         assert agent.waiting_inferred is True
 
@@ -231,21 +232,86 @@ class TestEndToEnd:
         assert agent.open_tools[0].detail == "pytest"
 
 
+class TestUnread:
+    """A result stays unread until you open it, wherever you open it."""
+
+    def finished(self, village: Village, line: str) -> None:
+        drop(village.config.spool_dir, line)
+        village.poll_once(at(1))
+
+    def restarted(self, village: Village) -> Village:
+        """A new daemon on the same database, knowing only that the session exists."""
+        again = Village(village.config)
+        again.world = again.world.with_agent(
+            replace(village.world.agents["sess-claude"], state=AgentState.DONE, waiting_reason=None, unread=False)
+        )
+        again._restore_unread()
+        return again
+
+    def test_opening_an_agent_marks_it_read(self, village):
+        self.finished(village, claude_line("Stop", at(0)))
+        assert village.snapshot()["agents"][0]["unread"] is True
+        village.mark_read("sess-claude")
+        assert village.snapshot()["agents"][0]["unread"] is False
+
+    def test_the_late_idle_notification_does_not_make_it_unread_again(self, village):
+        self.finished(village, claude_line("Stop", at(0)))
+        village.mark_read("sess-claude")
+        self.finished(village, claude_line("Notification", at(60), notification_type="idle_prompt"))
+        assert village.world.agents["sess-claude"].unread is False
+
+    def test_unread_survives_a_restart_and_a_failure_keeps_its_reason(self, village):
+        self.finished(village, claude_line("StopFailure", at(0), error="rate limit"))
+        agent = self.restarted(village).world.agents["sess-claude"]
+        assert (agent.state, agent.unread, agent.why()) == (AgentState.FAILED, True, "rate limit")
+
+    def test_read_survives_a_restart(self, village):
+        self.finished(village, claude_line("Stop", at(0)))
+        village.mark_read("sess-claude")
+        assert self.restarted(village).world.agents["sess-claude"].unread is False
+
+
+class TestPromptSafety:
+    """Typing `1` at a permission prompt approves it."""
+
+    def test_a_waiting_agent_is_not_typed_at(self, village):
+        drop(village.config.spool_dir, claude_line("PermissionRequest", at(0), tool_name="Bash"))
+        village.poll_once(at(1))
+        with pytest.raises(Refused, match="waiting for an answer"):
+            village.prompt_agent("sess-claude", "1")
+        assert village.detail("sess-claude")["canPrompt"] is False
+
+    def test_nor_is_a_parent_whose_subagent_is_asking(self, village):
+        drop(village.config.spool_dir, claude_line("UserPromptSubmit", at(0), prompt="go"))
+        ask = claude_line("PermissionRequest", at(1), tool_name="Bash", agent_id="ag1", agent_type="explore")
+        drop(village.config.spool_dir, ask)
+        village.poll_once(at(2))
+        with pytest.raises(Refused, match="waiting for an answer"):
+            village.prompt_agent("sess-claude", "1")
+
+
+def test_history_from_before_the_rename_reads_as_failed(village):
+    village.store._conn.execute(
+        "INSERT INTO transitions (ts, session_id, from_state, to_state) VALUES ('t', 's', 'working', 'blocked')"
+    )
+    assert village.store.recent_transitions()[0]["to_state"] == "failed"
+
+
 class TestConfigurability:
     def test_thresholds_are_tunable_without_touching_the_reducer(self, tmp_path, fake_proc):
         village = Village(
             VillageConfig(
                 spool_dir=tmp_path / "spool",
                 enable_history=False,
-                reducer=ReducerConfig(dangling_tool_s=5),
+                reducer=ReducerConfig(cursor_silence_waiting_s=5),
                 reaper=ReaperConfig(proc_root=fake_proc),
             )
         )
-        drop(village.config.spool_dir, claude_line("PreToolUse", at(0), tool_name="Bash", tool_use_id="t"))
+        drop(village.config.spool_dir, cursor_line("afterShellExecution", at(0), command="pytest"))
         village.poll_once(at(1))
-        assert village.world.agents["sess-claude"].state is AgentState.WORKING
+        assert village.world.agents["conv-cursor"].state is AgentState.WORKING
         village.poll_once(at(10))
-        assert village.world.agents["sess-claude"].state is AgentState.WAITING
+        assert village.world.agents["conv-cursor"].state is AgentState.WAITING
 
     def test_history_can_be_disabled(self, tmp_path):
         village = Village(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False))

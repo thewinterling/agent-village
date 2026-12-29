@@ -44,6 +44,12 @@ CREATE TABLE IF NOT EXISTS transitions (
     repo        TEXT
 );
 CREATE INDEX IF NOT EXISTS transitions_ts ON transitions(ts);
+
+CREATE TABLE IF NOT EXISTS unread (
+    session_id  TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    reason      TEXT
+);
 """
 
 
@@ -125,7 +131,30 @@ class HistoryStore:
     def recent_transitions(self, limit: int = 500) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:
             cur.execute("SELECT * FROM transitions ORDER BY id DESC LIMIT ?", (limit,))
-            return [dict(row) for row in cur.fetchall()]
+            rows = [dict(row) for row in cur.fetchall()]
+        # Rows from before the state was renamed.
+        for row in rows:
+            for side in ("from_state", "to_state"):
+                if row[side] == "blocked":
+                    row[side] = str(AgentState.FAILED)
+        return rows
+
+    def unread(self) -> dict[str, tuple[AgentState, str | None]]:
+        """Every session with an unread result: how its turn ended, and why if it failed."""
+        rows = self._conn.execute("SELECT session_id, state, reason FROM unread")
+        return {row["session_id"]: (AgentState(row["state"]), row["reason"]) for row in rows}
+
+    def set_unread(self, session_id: str, result: tuple[AgentState, str | None] | None) -> None:
+        """Remember an unread result, or forget it when `result` is None."""
+        if result is None:
+            self._conn.execute("DELETE FROM unread WHERE session_id = ?", (session_id,))
+        else:
+            state, reason = result
+            self._conn.execute(
+                "INSERT OR REPLACE INTO unread (session_id, state, reason) VALUES (?, ?, ?)",
+                (session_id, str(state), reason),
+            )
+        self._conn.commit()
 
     def session_timeline(self, session_id: str, limit: int = 300) -> list[dict[str, Any]]:
         with closing(self._conn.cursor()) as cur:
@@ -214,5 +243,5 @@ class HistoryStore:
             "prompts": counts.get("prompt_submit", 0),
             "turns": counts.get("turn_end", 0),
             "benchVisits": counts.get("needs_input", 0),
-            "failures": counts.get("tool_fail", 0) + counts.get("turn_fail", 0),
+            "failures": counts.get("turn_fail", 0),
         }

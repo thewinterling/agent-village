@@ -33,13 +33,44 @@ class AgentState(StrEnum):
     THINKING = "thinking"
     WORKING = "working"
     WAITING = "waiting"
-    BLOCKED = "blocked"
+    #: The turn ended in an error. One failed tool call is not this: agents recover from those.
+    FAILED = "failed"
     COMPACTING = "compacting"
     DONE = "done"
     #: Finished long enough ago to have turned in for the night, but still worth looking at.
     SLEEPING = "sleeping"
     GONE = "gone"
 
+
+class Group(StrEnum):
+    """What an agent wants from you, most pressing first. Every view lists agents in this order."""
+
+    NEEDS_YOU = "needs_you"
+    WORKING = "working"
+    IDLE = "idle"
+    SLEEPING = "sleeping"
+
+
+#: How each group is titled, and the state whose colour it wears.
+GROUP_STYLE = {
+    Group.NEEDS_YOU: ("Needs you", AgentState.WAITING),
+    Group.WORKING: ("Working", AgentState.WORKING),
+    Group.IDLE: ("Idle", AgentState.DONE),
+    Group.SLEEPING: ("Sleeping", AgentState.SLEEPING),
+}
+
+_STATE_GROUP = {
+    AgentState.WAITING: Group.NEEDS_YOU,
+    AgentState.THINKING: Group.WORKING,
+    AgentState.WORKING: Group.WORKING,
+    AgentState.COMPACTING: Group.WORKING,
+    # A session that has just opened is sitting at an empty prompt, not doing anything yet.
+    AgentState.SPAWNING: Group.IDLE,
+    AgentState.DONE: Group.IDLE,
+    AgentState.FAILED: Group.IDLE,
+    AgentState.SLEEPING: Group.SLEEPING,
+    AgentState.GONE: Group.SLEEPING,
+}
 
 #: States an avatar can never leave. Used by the store to retire agents.
 TERMINAL_STATES = frozenset({AgentState.GONE})
@@ -200,9 +231,9 @@ class Agent:
     waiting_reason: str | None = None
     #: How often each plan file has come up, as `(name, count)`. See `plan`.
     plan_mentions: tuple[tuple[str, int], ...] = ()
-    #: Finished and not yet looked at. Set by Claude's `idle_prompt`, cleared by the next prompt.
-    #: Distinct from WAITING: the agent is not stuck, it just has something for you to read.
-    needs_attention: bool = False
+    #: Finished or failed, and not opened since. Cleared by opening it in any view or by the next
+    #: prompt. Distinct from WAITING: it is not stuck, it just has something for you to read.
+    unread: bool = False
 
     @property
     def repo(self) -> str | None:
@@ -265,6 +296,20 @@ class Agent:
             return self.title
         return f"{self.agent_type} subagent" if self.agent_type else None
 
+    @property
+    def group(self) -> Group:
+        return Group.NEEDS_YOU if self.unread else _STATE_GROUP[self.state]
+
+    def why(self) -> str | None:
+        """Why it waits or failed, in words. None in every other state."""
+        if self.state is AgentState.FAILED:
+            return self.waiting_reason or "The turn ended in an error."
+        if self.state is not AgentState.WAITING:
+            return None
+        if self.waiting_inferred:
+            return "Silent mid-turn. Cursor does not say when it is waiting, so this is a guess."
+        return self.last_assistant
+
     def state_age_s(self, now: datetime) -> float:
         return max(0.0, (now - self.state_since).total_seconds())
 
@@ -308,7 +353,8 @@ class Agent:
             "toolCount": self.tool_count,
             "waitingInferred": self.waiting_inferred,
             "waitingReason": self.waiting_reason,
-            "needsAttention": self.needs_attention,
+            "unread": self.unread,
+            "why": self.why(),
         }
 
 
@@ -337,8 +383,39 @@ class World:
         return {
             "updatedAt": self.updated_at.isoformat(),
             "now": now.isoformat(),
-            "agents": [a.to_dict(now) for a in self.agents.values()],
+            "agents": [{**a.to_dict(now), "group": str(group)} for a, group in self.listed()],
         }
+
+    def children(self, session_id: str) -> list[Agent]:
+        return [a for a in self.agents.values() if a.parent_session_id == session_id]
+
+    def is_waiting(self, agent: Agent) -> bool:
+        """Whether its terminal is showing a question. A subagent asks in its parent's terminal."""
+        return any(a.state is AgentState.WAITING for a in (agent, *self.children(agent.session_id)))
+
+    def listed(self) -> list[tuple[Agent, Group]]:
+        """Every agent with its group, in the order all views show them.
+
+        Groups first, then whoever arrived first, so a row keeps its place while its agent
+        flips between thinking and working. Sleeping goes newest first instead. Subagents
+        follow their parent and count towards its group, because views fold them away and a
+        question from one must not get lost in there.
+        """
+        order = list(Group)
+        top = []
+        for agent in self.agents.values():
+            if agent.parent_session_id in self.agents:
+                continue
+            group = Group.NEEDS_YOU if self.is_waiting(agent) else agent.group
+            age = agent.last_event_at if group is Group.SLEEPING else agent.spawned_at
+            key = -age.timestamp() if group is Group.SLEEPING else age.timestamp()
+            top.append((order.index(group), key, agent.session_id, agent, group))
+
+        out: list[tuple[Agent, Group]] = []
+        for *_, agent, group in sorted(top, key=lambda row: row[:3]):
+            out.append((agent, group))
+            out += [(c, group) for c in sorted(self.children(agent.session_id), key=lambda c: c.spawned_at)]
+        return out
 
 
 #: A line that is scaffolding rather than the request: a lone wrapper tag such as

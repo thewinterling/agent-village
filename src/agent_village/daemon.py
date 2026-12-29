@@ -7,13 +7,25 @@ driven from a test without an event loop or a socket.
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from .control import ControlConfig, Refused, send_prompt, stop, why_not_promptable, why_not_stoppable
 from .identity import appearance
-from .models import MAX_CUSTOM_TITLE, Agent, AgentState, EventKind, Source, VillageEvent, World, utcnow
+from .models import (
+    GROUP_STYLE,
+    MAX_CUSTOM_TITLE,
+    Agent,
+    AgentState,
+    EventKind,
+    Group,
+    Source,
+    VillageEvent,
+    World,
+    utcnow,
+)
 from .reaper import ReaperConfig, dead_sessions
 from .reducer import ReducerConfig, apply, tick
 from .spool import DEFAULT_SPOOL, SpoolReader
@@ -31,6 +43,9 @@ from .transcript import (
 )
 
 log = logging.getLogger(__name__)
+
+#: Typing `1` at a permission prompt approves it, so nothing gets typed while one is open.
+ANSWER_IT_THERE = "It is waiting for an answer in its own terminal, and a prompt sent now could answer it by accident."
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +87,8 @@ class Village:
         self._claude_names: dict[str, str] = {}
         #: Every session's custom title, kept after the agent itself is retired. See `_keep_custom_titles`.
         self._custom_titles: dict[str, str] = {}
+        #: What the store has as unread, so only changes are written. See `_sync_unread`.
+        self._unread: dict[str, tuple[AgentState, str | None]] = self.store.unread() if self.store else {}
 
     # -- lifecycle ---------------------------------------------------------------------
 
@@ -101,6 +118,7 @@ class Village:
         for event in events:
             self.world = apply(self.world, event, self.config.reducer)
         self._restore_custom_titles()
+        self._restore_unread()
         self._record_backfilled_usage(events)
         self._sync_states(record=False)
         log.info("backfilled %d agents from %d events", len(self.world.agents), len(events))
@@ -118,6 +136,30 @@ class Village:
         for session_id, title in self._custom_titles.items():
             if agent := self.world.agents.get(session_id):
                 self.world = self.world.with_agent(replace(agent, custom_title=title or None))
+
+    def _restore_unread(self) -> None:
+        """Mark what you had not read before the restart. Backfill only knows a session exists."""
+        for session_id, (state, reason) in self._unread.items():
+            if agent := self.world.agents.get(session_id):
+                self.world = self.world.with_agent(replace(agent, state=state, waiting_reason=reason, unread=True))
+
+    def _sync_unread(self) -> None:
+        """Write unread changes through to the store. Sessions not in the village keep their row."""
+        for session_id, agent in self.world.agents.items():
+            known = self._unread.get(session_id)
+            if agent.unread and agent.state is not AgentState.GONE:
+                # An unread agent that has gone to sleep is still remembered by how it finished.
+                result = (agent.state, agent.waiting_reason if agent.state is AgentState.FAILED else None)
+                if known == result or (known and agent.state is AgentState.SLEEPING):
+                    continue
+                self._unread[session_id] = result
+            elif known:
+                result = None
+                del self._unread[session_id]
+            else:
+                continue
+            if self.store:
+                self.store.set_unread(session_id, result)
 
     def _keep_custom_titles(self, before: World) -> None:
         """Remember each session's custom title, and give it back to a session that returns.
@@ -177,6 +219,7 @@ class Village:
             )
 
         self._sync_states()
+        self._sync_unread()
         self._retire_departed(now)
         self.titler.start_due(self.world.agents.values(), now)
         return self.world is not before or bool(events)
@@ -262,12 +305,21 @@ class Village:
     def snapshot(self, now: datetime | None = None) -> dict:
         now = now or utcnow()
         payload = self.world.to_dict(now)
-        for entry, agent in zip(payload["agents"], self.world.agents.values()):
-            entry["appearance"] = appearance(agent.session_id, agent.model)
+        for entry in payload["agents"]:
+            entry["appearance"] = appearance(entry["sessionId"], entry["model"])
+        payload["groups"] = self.groups()
         payload["counts"] = self.counts()
         if self.store:
             payload["stats"] = self.store.daily_stats()
         return payload
+
+    def groups(self) -> list[dict]:
+        """The groups in order, each with its title, colour and head count. Subagents are not counted."""
+        sizes = Counter(g for a, g in self.world.listed() if a.parent_session_id not in self.world.agents)
+        return [
+            {"id": str(g), "label": label, "colourOf": str(state), "count": sizes[g]}
+            for g, (label, state) in ((g, GROUP_STYLE[g]) for g in Group)
+        ]
 
     def counts(self) -> dict[str, int]:
         counts = {str(state): 0 for state in AgentState}
@@ -309,7 +361,7 @@ class Village:
         blocked = why_not_stoppable(agent, self.config.control)
         data["canStop"] = blocked is None
         data["stopBlockedReason"] = blocked
-        no_prompt = why_not_promptable(agent, self.config.control)
+        no_prompt = self._why_not_promptable(agent)
         data["canPrompt"] = no_prompt is None
         data["promptBlockedReason"] = no_prompt
         data["narrative"] = self._narrative(agent)
@@ -355,17 +407,31 @@ class Village:
         log.info("sent stop signal to %s (pid %d)", session_id, pid)
         return pid
 
+    def _why_not_promptable(self, agent: Agent) -> str | None:
+        reason = why_not_promptable(agent, self.config.control)
+        return reason or (ANSWER_IT_THERE if self.world.is_waiting(agent) else None)
+
     def prompt_agent(self, session_id: str, text: str) -> str:
         """Type a prompt into an agent's terminal. Returns the tmux pane it went to."""
         agent = self.world.agents.get(session_id)
         if agent is None:
             raise Refused("No such agent.", status=404)
+        if self.world.is_waiting(agent):
+            raise Refused(ANSWER_IT_THERE)
         pane = send_prompt(agent, text, self.config.control)
         # Deliberately no state change here. The agent's own hooks report that it started
         # working, the same as if you had typed it - and if it was busy, Claude has queued
         # the prompt and nothing should happen until it gets to it.
         log.info("sent a prompt to %s (pane %s)", session_id, pane)
         return pane
+
+    def mark_read(self, session_id: str) -> None:
+        """You have opened this agent, so its result is no longer news in any view."""
+        agent = self.world.agents.get(session_id)
+        if agent is None:
+            raise Refused("No such agent.", status=404)
+        self.world = self.world.with_agent(replace(agent, unread=False))
+        self._sync_unread()
 
     def dismiss_agent(self, session_id: str, now: datetime | None = None) -> None:
         """Retire an avatar without touching the agent behind it."""
