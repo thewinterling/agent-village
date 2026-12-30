@@ -66,6 +66,17 @@ class TestKeys:
         assert sum(call.count("78") for call in tmux.calls) == 2500
         assert all(len(call) <= 1004 for call in tmux.calls)
 
+    @pytest.mark.parametrize(("notches", "sent"), [(-2, b"\x1b[<64;40;12M" * 2), (1, b"\x1b[<65;40;12M")])
+    def test_the_wheel_reaches_a_program_that_reads_the_mouse(self, proc, notches, sent):
+        tmux = FakeTmux(status="1", text="")
+        terminal(proc, tmux).wheel(notches, 40, 12)
+        assert tmux.calls[-1] == ["send-keys", "-t", "%3", "-H", *(f"{byte:02x}" for byte in sent)]
+
+    def test_the_wheel_is_not_typed_into_one_that_does_not(self, proc):
+        tmux = FakeTmux(status="0", text="")
+        terminal(proc, tmux).wheel(1, 40, 12)
+        assert not any("send-keys" in call for call in tmux.calls)
+
     def test_nothing_is_typed_once_claude_has_exited(self, proc):
         """The pane goes back to a shell, and a prompt typed into a shell is a command."""
         tmux = FakeTmux()

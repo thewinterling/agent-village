@@ -85,9 +85,12 @@ agent.
 | `alt+q`          | Quit. Your agents keep running.                                                |
 
 **Typing.** The chat of a session in tmux is its real terminal, so menus, permission prompts, pasting,
-`esc` and `ctrl-c` all work. A few keys are different: `PgUp` and `PgDn` scroll until you type something,
-and `←` at an empty prompt and `ctrl-z` do nothing. A session outside tmux can only be read, and the title
-says why.
+`esc` and `ctrl-c` all work, except that `←` at an empty prompt and `ctrl-z` do nothing. A session outside tmux
+can only be read, and the title says why.
+
+**Scrolling.** Use the mouse wheel, `shift+↑` and `shift+↓` for a line, or `PgUp` and `PgDn` for a page. Typing
+or scrolling back down returns to now. A full-screen program like opencode gets these keys and the wheel itself.
+To select text with the mouse, hold `shift` while you drag.
 
 **Resuming.** Open a sleeping session to read it, and press `enter` to go on. It runs in a tmux window
 of its own, in the folder it was started in.
