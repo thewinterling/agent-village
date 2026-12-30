@@ -8,6 +8,7 @@ import json
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -397,6 +398,7 @@ class FakeTerminal:
         self.pid = 1
         self.alive = True
         self.commands: list[str] = []
+        self.wheeled: list[int] = []
         self.closed = False
         self.busy = False
         self.size: tuple[int, int] | None = None
@@ -412,6 +414,9 @@ class FakeTerminal:
     def send(self, data):
         self.sent += data
         return self.alive
+
+    def wheel(self, notches, column, row):
+        self.wheeled.append(notches)
 
     def close(self):
         self.closed = True
@@ -448,6 +453,11 @@ def press(app, *keys) -> None:
 
 
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
+SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
+#: A mouse as terminals report it, in the newer form and in the one tmux uses for some: the button, then where it is.
+WHEEL_UP, WHEEL_DOWN = b"\x1b[<64;10;5M", b"\x1b[<65;10;5M"
+OLD_WHEEL_UP, OLD_WHEEL_DOWN = b"\x1b[M`*%", b"\x1b[Ma*%"
+CLICK, OLD_CLICK = b"\x1b[<0;10;5M\x1b[<0;10;5m", b"\x1b[M *%\x1b[M#*%"
 
 
 class TestInsideAnAgentsTerminal:
@@ -514,6 +524,51 @@ class TestInsideAnAgentsTerminal:
         app.draw()
         app.type(PAGE_UP)
         assert pane.sent == PAGE_UP
+
+    @pytest.mark.parametrize(
+        ("up", "down", "lines"),
+        [(SHIFT_UP, SHIFT_DOWN, 1), (WHEEL_UP, WHEEL_DOWN, 3), (OLD_WHEEL_UP, OLD_WHEEL_DOWN, 3)],
+    )
+    def test_shift_arrows_and_the_wheel_scroll_by_lines(self, app, pane, up, down, lines):
+        pane.frame = Frame(pane.past, cursor_y=199, cursor_x=3)
+        press(app, RIGHT)
+        app.draw()
+        at = app.screen.find("line 199")
+        app.type(up + up)
+        app.draw()
+        assert app.screen.find(f"line {199 - 2 * lines}") == at
+        assert any(f"{2 * lines} more lines" in row for row in app.screen.rows)
+        app.type(down)
+        app.draw()
+        assert app.screen.find(f"line {199 - lines}") == at
+        app.type(down)
+        app.draw()
+        assert app.follow, "back at the bottom it is live again"
+        assert pane.sent == b""
+
+    def test_a_click_is_not_typed_into_the_chat(self, app, pane):
+        press(app, RIGHT)
+        app.type(CLICK + b"a" + OLD_CLICK + b"b")
+        assert pane.sent == b"ab"
+        assert app.follow
+
+    def test_a_full_screen_program_gets_the_wheel_and_shift_arrows_itself(self, app, pane):
+        pane.frame = replace(pane.frame, alternate=True)
+        press(app, RIGHT)
+        app.draw()
+        app.type(WHEEL_UP + WHEEL_UP)
+        app.type(OLD_WHEEL_DOWN)
+        app.type(SHIFT_UP)
+        assert (pane.wheeled, pane.sent, app.follow) == ([-2, 1], SHIFT_UP, True)
+
+    @pytest.mark.parametrize("cut", range(1, len(WHEEL_UP)))
+    def test_a_mouse_report_that_arrives_in_two_parts_is_read_as_one(self, app, monkeypatch, cut):
+        parts = [b"x" + WHEEL_UP[:cut], WHEEL_UP[cut:]]
+        monkeypatch.setattr(top.os, "get_terminal_size", lambda: top.os.terminal_size((80, 24)))
+        monkeypatch.setattr(top.sys, "stdin", SimpleNamespace(fileno=lambda: 0))
+        monkeypatch.setattr(top.select, "select", lambda r, w, x, wait: (r if parts else [], [], []))
+        monkeypatch.setattr(top.os, "read", lambda fd, size: parts.pop(0))
+        assert app._typed(0.1) == b"x" + WHEEL_UP
 
     def test_when_claude_exits_the_chat_becomes_read_only(self, app, pane):
         press(app, RIGHT)
@@ -670,6 +725,22 @@ class TestReadOnlyChat:
         app.poll(force=True)
         app.draw()
         assert "read only: Not in tmux." in app.screen.rows[1]
+
+    def test_shift_arrows_and_the_wheel_scroll_it_and_a_click_does_nothing(self, app, monkeypatch):
+        app.daemon.lines = [[{"t": f"line {i}"}] for i in range(200)]
+        press(app, DOWN, RIGHT)
+        app.poll(force=True)
+        app.draw()
+        bottom = app.detail_scroll
+        buttons = [curses.BUTTON4_PRESSED, curses.BUTTON4_PRESSED, curses.BUTTON5_PRESSED, curses.BUTTON1_PRESSED]
+        monkeypatch.setattr(top.curses, "getmouse", lambda: (0, 10, 5, 0, buttons.pop(0)))
+        app.screen.keys = [curses.KEY_SR, curses.KEY_SR, curses.KEY_SF, *[curses.KEY_MOUSE] * 4]
+        where = []
+        while app.screen.keys:
+            if (key := app._key()) is not None:
+                app.handle(key)
+            where.append(bottom - app.detail_scroll)
+        assert where == [1, 2, 1, 4, 7, 4, 4]
 
     def test_it_opens_up_once_the_agent_has_a_terminal(self, app, pane):
         press(app, DOWN, RIGHT)
@@ -1250,6 +1321,12 @@ class TestDialogs:
         app.screen.keys = ["x", "\x1b"]
         press(app, b"\x1br")
         assert app.daemon.acted == []
+
+    def test_the_wheel_does_not_answer_a_question(self, app, monkeypatch):
+        monkeypatch.setattr(top.curses, "getmouse", lambda: (0, 10, 5, 0, curses.BUTTON4_PRESSED))
+        app.screen.keys = [curses.KEY_MOUSE, "y"]
+        press(app, b"\x1bd")
+        assert app.daemon.acted == [("a", "dismiss", None)]
 
     @pytest.mark.parametrize(("key", "action"), [(b"\x1bs", "stop"), (b"\x1bd", "dismiss")])
     def test_one_y_confirms_and_anything_else_cancels(self, app, key, action):

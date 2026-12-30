@@ -182,6 +182,11 @@ class Terminal:
                 return False
         return True
 
+    def wheel(self, notches: int, column: int, row: int) -> None:
+        """Turn the mouse wheel over a place in the pane, up when negative. Only if the program there reads a mouse."""
+        if (self._tmux("display-message", "-p", "-t", self.pane, "#{mouse_sgr_flag}") or "").strip() == "1":
+            self.send(f"\x1b[<{64 if notches < 0 else 65};{column};{row}M".encode() * abs(notches))
+
     def command(self, text: str) -> bool:
         """Run a slash command, if Claude is at an empty prompt. False when it was not, and nothing was typed."""
         frame = self.view()

@@ -52,9 +52,9 @@ ACTION_KEYS = (
 )
 LIST_KEYS = "alt + ↑↓ select  → open chat  " + ACTION_KEYS
 CHAT_KEYS = "alt + ← list  ↑↓ other agent  " + ACTION_KEYS
-#: What the keys without alt do in an open chat: they are the agent's, except for paging.
-LIVE_KEYS = "PgUp/PgDn scroll  the rest goes to the agent    " + CHAT_KEYS
-SCROLLED_KEYS = "PgUp/PgDn scroll  type to return to now    " + CHAT_KEYS
+#: What the keys without alt do in an open chat: they are the agent's, except for scrolling.
+LIVE_KEYS = "shift+↑↓ PgUp/PgDn scroll  the rest goes to the agent    " + CHAT_KEYS
+SCROLLED_KEYS = "shift+↑↓ PgUp/PgDn scroll  type to return to now    " + CHAT_KEYS
 READ_ONLY_KEYS = "↑↓ PgUp/PgDn Home/End scroll    " + CHAT_KEYS
 #: Has the terminal mark pastes, so a pasted newline is text and not enter. "h" on, "l" off.
 BRACKETED_PASTE = "\x1b[?2004{}"
@@ -77,6 +77,18 @@ ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_SLASH 
 OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazem/])")
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
+SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
+SCROLLS = re.compile(rb"(?:\x1b\[(?:[56]~|1;2[AB]))+")
+#: A mouse event in a live chat, in the terminal's newer form or its older one, which counts from 32.
+MOUSE = re.compile(rb"\x1b\[(?:<(\d+);\d+;\d+[Mm]|M(.)..)", re.DOTALL)
+#: The start of one whose end has not arrived yet.
+HALF_MOUSE = re.compile(rb"\x1b(?:\[(?:<[\d;]*|M.{0,2})?)?\Z", re.DOTALL)
+#: The wheel's two directions, as `_key` returns them. No key of curses is negative.
+WHEEL_UP, WHEEL_DOWN = -1, -2
+#: Lines per notch of the wheel.
+NOTCH = 3
+#: How long to wait after an esc for the rest of a sequence.
+ESC_MS = 25
 #: Without a key for this long you may have walked away, so an open chat rings the bell like any other.
 AWAY_S = 60.0
 #: Same pace as the web strip; the series moves a minute at a time.
@@ -902,6 +914,14 @@ class Top:
             key = self.screen.get_wch()
         except curses.error:
             return None
+        if key == curses.KEY_MOUSE:
+            with contextlib.suppress(curses.error):  # an event it did not want
+                button = curses.getmouse()[4]
+                if button & curses.BUTTON4_PRESSED:
+                    return WHEEL_UP
+                if button & curses.BUTTON5_PRESSED:
+                    return WHEEL_DOWN
+            return None
         if isinstance(key, int):
             return ALT_ARROW_NAMES.get(curses.keyname(key), key)
         if key != "\x1b":
@@ -962,7 +982,7 @@ class Top:
         while True:
             self._popup(title, body, "y yes   any other key cancels")
             key = self._key()
-            if key not in (None, curses.KEY_RESIZE):
+            if key not in (None, curses.KEY_RESIZE, WHEEL_UP, WHEEL_DOWN):
                 return key in ("y", "Y")
 
     def act(self, action: str, payload: dict | None = None, done: str = "") -> str | None:
@@ -1184,14 +1204,16 @@ class Top:
         match key:
             case "\n" | "\r" | curses.KEY_ENTER if (self.detail or {}).get("closed"):
                 self._resume()
-            case curses.KEY_UP:
-                self.detail_scroll, self.follow = max(0, self.detail_scroll - 1), False
-            case curses.KEY_DOWN:
-                self.detail_scroll += 1
+            case curses.KEY_UP | curses.KEY_SR:  # the second is shift+↑, as in a live chat
+                self._scroll_by(-1)
+            case curses.KEY_DOWN | curses.KEY_SF:
+                self._scroll_by(1)
+            case _ if key in (WHEEL_UP, WHEEL_DOWN):
+                self._scroll_by(-NOTCH if key == WHEEL_UP else NOTCH)
             case curses.KEY_PPAGE:
-                self.detail_scroll, self.follow = max(0, self.detail_scroll - self.detail_h), False
+                self._scroll_by(-self.detail_h)
             case curses.KEY_NPAGE:
-                self.detail_scroll += self.detail_h
+                self._scroll_by(self.detail_h)
             case curses.KEY_HOME:
                 self.detail_scroll, self.follow = 0, False
             case curses.KEY_END:
@@ -1201,11 +1223,19 @@ class Top:
         """Bytes typed in a live chat. The agent gets them as they are, bar ours. False means quit."""
         self.note = ""
         self._read()
+        if events := MOUSE.findall(data):
+            data = MOUSE.sub(b"", data)
+            # Shift, alt and ctrl are bits of their own in the button's number.
+            buttons = [(int(new) if new else old[0] - 32) & ~28 for new, old in events]
+            if notches := buttons.count(65) - buttons.count(64):
+                self._wheel(notches)
+            if not data:
+                return True
         ours = OURS.search(data)
         data, rest = (data[: ours.start()], data[ours.end() :]) if ours else (data, b"")
-        pages = re.fullmatch(rb"(?:\x1b\[[56]~)+", data)
-        if pages and not self.alternate:
-            self._page(data.count(PAGE_DOWN) - data.count(PAGE_UP))
+        if SCROLLS.fullmatch(data) and not self.alternate:
+            pages = data.count(PAGE_DOWN) - data.count(PAGE_UP)
+            self._scroll_by(pages * self.detail_h + data.count(SHIFT_DOWN) - data.count(SHIFT_UP))
         elif LEFTS.fullmatch(data) and (frame := self.terminal.view()) and frame.at_empty_prompt():
             # Claude takes it as "move this session to the background", easily done by accident here.
             self.note = "alt+← goes back to the list. ← alone would move this session to the background."
@@ -1221,17 +1251,26 @@ class Top:
                 return self.type(rest)
         return True
 
-    def _page(self, pages: int) -> None:
-        """Scroll the live chat. Its scrollback is read once, when leaving the newest output."""
-        if self.follow:
-            frame = self.terminal.view(history=True) if pages < 0 else None
+    def _wheel(self, notches: int) -> None:
+        """The mouse wheel over a live chat, up when negative."""
+        if self.alternate:
+            # shortcut: always over the middle, pass on where the mouse is once a program has two things to scroll.
+            self.terminal.wheel(notches, self.screen.getmaxyx()[1] // 2, self.detail_h // 2)
+        else:
+            self._scroll_by(notches * NOTCH)
+
+    def _scroll_by(self, lines: int) -> None:
+        """Scroll the open chat. A live one's scrollback is read once, when leaving the newest output."""
+        if self.terminal and self.follow:
+            frame = self.terminal.view(history=True) if lines < 0 else None
             if not frame:
                 return
             width = self.screen.getmaxyx()[1]
             self.history = [row for line in frame.lines for row in fold(line, width)]
             self.detail_scroll = max(0, len(self.history) - self.detail_h)
+        if lines < 0:
             self.follow = False
-        self.detail_scroll = max(0, self.detail_scroll + pages * self.detail_h)
+        self.detail_scroll = max(0, self.detail_scroll + lines)
 
     def _ended(self) -> None:
         self._detach()
@@ -1261,6 +1300,9 @@ class Top:
         # Raw and untranslated, so ctrl-c and enter reach the agent as the bytes they are.
         curses.raw()
         curses.nonl()
+        # Clicks come along with the wheel, and are dropped. Without a wait, which would be for double clicks.
+        curses.mousemask(curses.BUTTON4_PRESSED | curses.BUTTON5_PRESSED)
+        curses.mouseinterval(0)
         restore_sizes()
         if pane := os.environ.get("TMUX_PANE"):
             self.window = WindowName(pane)
@@ -1291,7 +1333,13 @@ class Top:
         size = os.get_terminal_size()
         if (size.lines, size.columns) != self.screen.getmaxyx():
             curses.resizeterm(size.lines, size.columns)  # normally done by the curses read this replaces
-        return os.read(sys.stdin.fileno(), 65536) if select.select([sys.stdin], [], [], wait)[0] else b""
+        data = b""
+        while select.select([sys.stdin], [], [], wait)[0] and (more := os.read(sys.stdin.fileno(), 65536)):
+            data += more
+            if not HALF_MOUSE.search(data):
+                break
+            wait = ESC_MS / 1000  # half a mouse event would be typed into the chat
+        return data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1299,7 +1347,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--url", default="http://127.0.0.1:8847", help="where villaged is listening")
     args = parser.parse_args(argv)
     # Esc should close a pane now, not after curses' default one-second wait for an escape sequence.
-    curses.set_escdelay(25)
+    curses.set_escdelay(ESC_MS)
     # Closing its pane must still give the open session's window its size back.
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, lambda *_: sys.exit())
