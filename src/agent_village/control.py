@@ -6,13 +6,14 @@ the target process before anything is sent.
 
 Two distinct actions, often confused:
 
-* **stop** terminates the agent's process. Claude CLI only, and recoverable - the drawer hands
-  you the `claude --resume` line for the session you just stopped.
+* **stop** terminates the agent's process. Recoverable - the drawer hands you the command that
+  resumes the session you just stopped. Not for Cursor. opencode's turns run in a server that all its
+  sessions share, so there it ends the turn and closes the terminal.
 * **dismiss** is purely cosmetic. It retires the avatar and touches nothing outside the
   village. A still-running agent reappears on its next hook event, which is the honest
   outcome: dismissing something does not make it stop.
-* **prompt** types into the agent's terminal. Claude CLI running under tmux only - see
-  `send_prompt` for why that is the only channel there is.
+* **prompt** types into the agent's terminal, which has to be a tmux pane - see `send_prompt` for
+  why that is the only channel there is.
 """
 
 from __future__ import annotations
@@ -20,20 +21,25 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import shutil
 import signal
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .models import Agent, Source
+from .models import Agent, Source, clip
 
 #: Process names we are willing to signal. Checked against /proc/<pid>/comm immediately before
 #: sending, because pids are recycled and a stale one could by then be anything at all. The
-#: Claude CLI reports exactly "claude"; nothing else is on the list, deliberately.
-AGENT_COMMS = frozenset({"claude"})
+#: Claude CLI reports exactly "claude", and opencode's terminal "opencode" or the name of the file npm
+#: installs; nothing else is on the list, deliberately.
+AGENT_COMMS = frozenset({"claude", "opencode", "opencode.exe"})
+
+#: How each program is told to open a session again.
+RESUME_FLAG = {Source.CLAUDE: "--resume", Source.OPENCODE: "--session"}
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
@@ -48,6 +54,9 @@ class ControlConfig:
     tmux: str = "tmux"
     #: Where Claude Code notes each running process, as `<pid>.json` with its session id inside.
     sessions_dir: Path = Path.home() / ".claude" / "sessions"
+    #: The same for opencode's terminals, written by `hooks/opencode/tui.js` with the session each one shows.
+    terminals_dir: Path = Path.home() / ".agent-village" / "opencode"
+    opencode: str = "opencode"
     #: Long enough for a real instruction, short enough that a runaway paste cannot be typed
     #: into somebody's terminal one keystroke at a time.
     max_prompt_chars: int = 2000
@@ -73,9 +82,9 @@ def process_comm(pid: int, config: ControlConfig = DEFAULT_CONTROL) -> str | Non
         return None
 
 
-def _session_records(config: ControlConfig) -> Iterator[dict]:
-    """What Claude Code notes about each of its processes."""
-    for path in config.sessions_dir.glob("*.json"):
+def _session_records(*folders: Path) -> Iterator[dict]:
+    """What Claude Code notes about each of its processes, or opencode's plugin about each terminal."""
+    for path in (path for folder in folders for path in folder.glob("*.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
             yield {**record, "pid": int(record["pid"]), "sessionId": record["sessionId"]}
@@ -84,10 +93,19 @@ def _session_records(config: ControlConfig) -> Iterator[dict]:
 
 
 def running_sessions(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, int]:
-    """Session id to pid for every Claude process that is running now."""
+    """Session id to pid for every Claude process, and every opencode terminal, that is running now."""
+    return _running(config, config.sessions_dir, config.terminals_dir)
+
+
+def opencode_terminals(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, int]:
+    """Session id to pid for every opencode session that a terminal shows now."""
+    return _running(config, config.terminals_dir)
+
+
+def _running(config: ControlConfig, *folders: Path) -> dict[str, int]:
     return {
         record["sessionId"]: record["pid"]
-        for record in _session_records(config)
+        for record in _session_records(*folders)
         if process_comm(record["pid"], config) in config.allowed_comms
     }
 
@@ -95,7 +113,7 @@ def running_sessions(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, int]:
 def reported_status(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, tuple[str, datetime]]:
     """What each running session says it is doing (`busy`, `waiting` or `idle`), and since when."""
     out = {}
-    for record in _session_records(config):
+    for record in _session_records(config.sessions_dir, config.terminals_dir):
         status, since = record.get("status"), record.get("statusUpdatedAt")
         if isinstance(status, str) and isinstance(since, int | float):
             out[record["sessionId"]] = (status, datetime.fromtimestamp(since / 1000, tz=UTC))
@@ -104,7 +122,7 @@ def reported_status(config: ControlConfig = DEFAULT_CONTROL) -> dict[str, tuple[
 
 def background_job(session_id: str, config: ControlConfig = DEFAULT_CONTROL) -> str | None:
     """What `claude attach` calls a session that runs in the background, or None when it does not."""
-    for record in _session_records(config):
+    for record in _session_records(config.sessions_dir):
         if record["sessionId"] == session_id and record.get("kind") == "bg":
             return record.get("jobId") if (config.proc_root / str(record["pid"])).exists() else None
     return None
@@ -117,16 +135,37 @@ def _is_background_service(pid: int, config: ControlConfig) -> bool:
         return False
 
 
-def why_not_stoppable(agent: Agent, config: ControlConfig = DEFAULT_CONTROL) -> str | None:
-    """None when the agent can be stopped, otherwise a sentence saying why not."""
-    if agent.source is not Source.CLAUDE:
+def _opencode_program(agent: Agent, config: ControlConfig) -> str | None:
+    """The `opencode` command. A daemon started by systemd often has a short PATH, but a terminal knows its own."""
+    if found := shutil.which(config.opencode):
+        return found
+    try:
+        return os.readlink(config.proc_root / str(agent.pid) / "exe") if agent.pid else None
+    except OSError:
+        return None
+
+
+def why_not_stoppable(
+    agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, running: Sequence[str] = ()
+) -> str | None:
+    """None when the agent can be stopped, otherwise a sentence saying why not.
+
+    `running` are the opencode sessions in the middle of a turn that go with it: its own and its subagents'.
+    """
+    if agent.source is Source.CURSOR:
         return (
-            "Only Claude CLI agents can be stopped from here. A Cursor agent's recorded pid is "
-            "the shared editor process, so signalling it would take the whole IDE down."
+            "Cursor agents cannot be stopped from here. The recorded pid is the shared editor "
+            "process, so signalling it would take the whole IDE down."
         )
     if agent.is_subagent:
         return "This is a subagent and shares its parent's process. Stop the parent instead."
+    if running and not _opencode_program(agent, config):
+        return "The daemon cannot find the opencode command, which it needs to end the turn."
+    if running and not agent.pid:
+        return None
     if not agent.pid:
+        if agent.source is Source.OPENCODE:
+            return "Its turn is over and no terminal shows it, so there is nothing to stop."
         return "No process was ever recorded for this agent."
 
     comm = process_comm(agent.pid, config)
@@ -142,13 +181,36 @@ def why_not_stoppable(agent: Agent, config: ControlConfig = DEFAULT_CONTROL) -> 
     return None
 
 
-def stop(agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, kill=os.kill) -> int:
-    """Send the stop signal to an agent's process. Returns the pid signalled."""
-    reason = why_not_stoppable(agent, config)
+def opencode_api(program: str, operation: str, session_id: str, *more: str, run=subprocess.run) -> None:
+    """Have opencode's server do something to a session, through its own command line."""
+    try:
+        command = [program, "api", operation, "--param", f"sessionID={session_id}", *more]
+        done = run(command, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused(f"Could not reach opencode: {exc}") from exc
+    if done.returncode != 0:
+        raise Refused(f"opencode refused: {clip(done.stdout or done.stderr, 200) or done.returncode}")
+
+
+def stop(
+    agent: Agent,
+    config: ControlConfig = DEFAULT_CONTROL,
+    *,
+    running: Sequence[str] = (),
+    kill=os.kill,
+    run=subprocess.run,
+) -> int | None:
+    """End the turns that are `running`, and send the stop signal to the agent's process. Returns the pid signalled."""
+    reason = why_not_stoppable(agent, config, running=running)
     if reason:
         raise Refused(reason)
 
-    assert agent.pid is not None  # why_not_stoppable rejects a missing pid
+    # Closing the terminal alone would not end them: turns run in the server.
+    program = _opencode_program(agent, config) if running else None
+    for session_id in running if program else ():
+        opencode_api(program, "session.interrupt", session_id, run=run)
+    if agent.pid is None:
+        return None
     try:
         kill(agent.pid, config.stop_signal)
     except ProcessLookupError as exc:
@@ -162,7 +224,7 @@ def stop(agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, kill=os.kill)
 #
 # There is no API to hand a running CLI a new instruction. The one channel that exists is its
 # terminal, and the agents worth prompting are all sitting in a tmux pane, so the village types
-# into that pane exactly as you would. Claude queues what it receives mid-turn, which means a
+# into that pane exactly as you would. Both programs queue what they receive mid-turn, which means a
 # prompt sent to a busy agent lands after the current turn instead of being lost.
 
 
@@ -201,14 +263,13 @@ def pane_for_pid(pid: int, config: ControlConfig = DEFAULT_CONTROL, *, run=subpr
 
 def why_not_promptable(agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, run=subprocess.run) -> str | None:
     """None when the agent can be typed at, otherwise a sentence saying why not."""
-    if agent.source is not Source.CLAUDE:
-        return (
-            "Cursor agents live inside the editor and have no terminal to type into. Only "
-            "Claude CLI sessions can be prompted from here."
-        )
+    if agent.source is Source.CURSOR:
+        return "Cursor agents live inside the editor and have no terminal to type into."
     if agent.is_subagent:
         return "A subagent takes its instructions from its parent. Prompt the parent instead."
     if not agent.pid:
+        if agent.source is Source.OPENCODE:
+            return "No opencode terminal shows this session right now."
         return "No process was ever recorded for this agent."
     if process_comm(agent.pid, config) not in config.allowed_comms:
         return "That process is gone, or is no longer an agent."
@@ -253,7 +314,7 @@ CAPTURE_LINES = 3000
 def capture_pane(agent: Agent, config: ControlConfig = DEFAULT_CONTROL, *, run=subprocess.run) -> str | None:
     """What the agent's terminal shows, escape codes included, or None without a pane.
 
-    The same checks as prompting: only a live Claude process gets its pane read, so a recycled
+    The same checks as prompting: only a live agent's process gets its pane read, so a recycled
     pid never shows a stranger's terminal and a subagent never passes off its parent's as its own.
     """
     if why_not_promptable(agent, config, run=run) is not None:

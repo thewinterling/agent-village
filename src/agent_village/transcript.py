@@ -1,4 +1,4 @@
-"""Read the session transcripts both tools already write.
+"""Read the session transcripts Claude Code and Cursor already write. For opencode see `opencode.py`.
 
 Hooks are the authority on *state*, but they never mention a session's AI-generated title, its
 token spend, or the merge requests it opened. Only the transcript has those, so the daemon reads
@@ -414,18 +414,28 @@ def session_screen(session_id: str, source: Source) -> list[Line]:
     path = transcript_for(session_id, source)
     if path is None:
         return []
-    chat = _Chat()
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for raw in handle:
-                try:
-                    rec = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict):
-                    chat.claude(rec) if source is Source.CLAUDE else chat.cursor(rec)
+            return draw_chat(_parsed(handle), source)
     except OSError:
         return []
+
+
+def _parsed(lines: Iterable[str]) -> Iterator[dict]:
+    for raw in lines:
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict):
+            yield rec
+
+
+def draw_chat(records: Iterable[dict], source: Source) -> list[Line]:
+    """The records of a transcript as styled lines."""
+    chat = _Chat()
+    for rec in records:
+        chat.claude(rec) if source is Source.CLAUDE else chat.cursor(rec)
     return chat.lines()[-CAPTURE_LINES:]
 
 
@@ -458,6 +468,8 @@ def transcript_for(session_id: str, source: Source) -> Path | None:
     """
     if not session_id or not all(c.isalnum() or c in "-_" for c in session_id):
         return None
+    if source is Source.OPENCODE:
+        return None  # its sessions are all in one database
     if source is Source.CLAUDE:
         return next(iter(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl")), None)
     return next(iter(CURSOR_PROJECTS.glob(f"*/agent-transcripts/*/{session_id}.jsonl")), None)

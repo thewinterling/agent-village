@@ -320,7 +320,8 @@ export class Hud {
         </div>
         <div class="dim act-note" id="act-note">${
           a.canStop
-            ? "Stop sends Ctrl-C to the process. The session stays resumable with the command above."
+            ? `${a.source === "opencode" ? "Stop ends the turn and closes the terminal." : "Stop sends Ctrl-C to the process."}
+              The session stays resumable with the command above.`
             : esc(a.stopBlockedReason ?? "This agent cannot be stopped from here.")
         }</div>`)}
 

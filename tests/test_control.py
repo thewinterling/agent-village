@@ -8,6 +8,7 @@ to have open.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 from dataclasses import replace
@@ -311,6 +312,21 @@ class TestEndpoints:
     def client(self, tmp_path):
         app = create_app(VillageConfig(spool_dir=tmp_path / "spool", enable_history=False, backfill_within=None))
         return TestClient(app)
+
+    def test_a_slow_stop_does_not_hold_up_the_daemon(self, client, monkeypatch):
+        """opencode has to end the turn first, and may take its time to answer."""
+        on_the_loop = []
+
+        def stop_agent(session_id):
+            try:
+                on_the_loop.append(asyncio.get_running_loop())
+            except RuntimeError:
+                on_the_loop.append(None)
+
+        monkeypatch.setattr(client.app.state.village, "stop_agent", stop_agent)
+        headers = {"x-village-token": client.app.state.control_token, "host": "127.0.0.1:8847"}
+        assert client.post("/api/agents/a/stop", json={}, headers=headers).status_code == 200
+        assert on_the_loop == [None]
 
     def test_the_page_can_fetch_a_token(self, client):
         token = client.get("/api/session").json()["token"]

@@ -1,4 +1,4 @@
-"""Live titles: a few words saying what a session is doing, for those Claude Code has not named.
+"""Live titles: a few words saying what a session is doing, for those that have no name of their own.
 
 A third of sessions never get a title from Claude Code. For those the daemon asks a small model
 for one from the latest prompts whenever a new prompt comes in. Once Claude Code names the
@@ -26,7 +26,7 @@ from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from .models import RECENT_PROMPTS, Agent, AgentState, clip
+from .models import RECENT_PROMPTS, Agent, AgentState, Source, clip
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +170,8 @@ class Titler:
         self._asked.pop(session_id, None)
 
     def _due(self, agent: Agent, now: datetime) -> bool:
+        if agent.source is Source.OPENCODE:
+            return False  # it names its sessions itself, and its prompts may not be meant for Claude
         if agent.title or agent.state in _IDLE_STATES or agent.is_subagent or not agent.recent_prompts:
             return False
         if agent.session_id in self._in_flight:

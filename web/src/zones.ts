@@ -90,7 +90,7 @@ export const ZONES: Record<ZoneId, Zone> = {
     half: { x: 11.4, z: 9 },
     colour: 0x8a7050,
     arrangement: "table",
-    info: "Finished its turn and idle. A Claude session stays here until you close it.",
+    info: "Finished its turn and idle. A Claude or opencode session stays here until you close it.",
   },
   infirmary: {
     id: "infirmary",

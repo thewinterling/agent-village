@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 import pytest
 
 from agent_village import top
+from agent_village.control import Refused
 from agent_village.terminal import Frame
 from agent_village.top import (
     Daemon,
@@ -435,6 +436,7 @@ def app(monkeypatch, pane):
     monkeypatch.setattr(top.curses, "curs_set", lambda visible: None)
     monkeypatch.setattr(top.curses, "keyname", lambda key: b"")  # needs a real screen
     monkeypatch.setattr(top, "background_job", lambda session_id: None)
+    monkeypatch.setattr(top.shutil, "which", lambda name: None)  # what is installed here is no business of a test
     t = top.Top(FakeCurses(), FakeDaemon())
     t.poll()
     return t
@@ -845,6 +847,105 @@ class TestNewSession:
         press(app, b"\x1bn")
         assert "claude" in app.note
         assert not app.focus_detail
+
+
+class TestOpencode:
+    """An opencode session is used like a Claude one. Only the program behind it is another."""
+
+    ROWS = ("+ new claude session", "+ new opencode session")
+
+    @pytest.fixture
+    def app(self, app, pane, monkeypatch, tmp_path):
+        """Agent `a` is an opencode session in a terminal, and both programs are installed."""
+        self.started, self.told = [], []
+        monkeypatch.setattr(top.shutil, "which", lambda name: "/bin/" + name)
+        monkeypatch.setattr(top, "running_sessions", dict)
+        monkeypatch.setattr(
+            top.Terminal,
+            "start",
+            lambda folder, program, resume=None: self.started.append((folder, program, resume)) or pane,
+        )
+        monkeypatch.setattr(top, "opencode_api", lambda *command: self.told.append(command))
+        app.new_rows = list(top.NEW_ROWS)
+        for a in app.daemon.agents:
+            a.update(source="opencode", cwd=str(tmp_path))
+        app.poll(force=True)
+        return app
+
+    def test_its_chat_opens_live(self, app, pane):
+        press(app, RIGHT)
+        app.type(b"hello")
+        assert pane.sent == b"hello"
+
+    def test_the_list_offers_a_new_session_of_each(self, app):
+        app.draw()
+        rows = [app.screen.find(row) for row in self.ROWS]
+        assert rows[1] == rows[0] + 1
+
+    @pytest.mark.parametrize("nth", [0, 1])
+    def test_each_row_starts_its_own_program(self, app, tmp_path, nth):
+        press(app, *[DOWN] * (2 + nth))
+        app.draw()
+        assert app.selected == app.new_rows[nth]
+        app.screen.keys = ["\r"]
+        press(app, RIGHT)
+        assert self.started == [(str(tmp_path), ("/bin/claude", "/bin/opencode")[nth], None)]
+
+    def test_alt_n_starts_another_one_like_the_selected_and_says_which(self, app, monkeypatch):
+        asked = []
+        monkeypatch.setattr(app, "ask", lambda title, *_: asked.append(title))
+        press(app, b"\x1bn")
+        assert asked == ["new opencode session"]
+
+    def test_only_installed_programs_are_offered(self, app, monkeypatch):
+        monkeypatch.setattr(top.shutil, "which", lambda name: "/bin/opencode" if name == "opencode" else None)
+        assert top.Top(app.screen, app.daemon).new_rows == ["new opencode"]
+        monkeypatch.setattr(top.shutil, "which", lambda name: None)
+        assert top.Top(app.screen, app.daemon).new_rows == ["new"], "a note says what is missing"
+
+    @pytest.mark.parametrize(
+        ("state", "title"), [("sleeping", "closed, enter resumes it"), ("waiting", "no terminal, enter opens one")]
+    )
+    def test_enter_opens_one_without_a_terminal(self, app, pane, monkeypatch, tmp_path, state, title):
+        monkeypatch.setattr(top.Terminal, "open", lambda pid: None)
+        detail = {"sessionId": "a", "state": state, "source": "opencode", "closed": True, "resumeFolder": str(tmp_path)}
+        monkeypatch.setattr(app.daemon, "detail", lambda sid, screen=True: detail)
+        press(app, RIGHT)
+        app.poll(force=True)
+        app.draw()
+        assert title in app.screen.rows[1]
+        press(app, "\r")
+        assert self.started == [(str(tmp_path), "/bin/opencode", "a")]
+        assert app.terminal is pane
+
+    def test_a_new_name_reaches_opencode_even_while_it_works(self, app):
+        app.agents[0]["state"] = "working"
+        app.screen.keys = ["\x15", *"cart", "\r"]
+        press(app, b"\x1br")
+        assert self.told == [("opencode", "session.update", "a", "--data", '{"title": "cart"}')]
+        assert app.note == "renamed, in opencode too."
+
+    def test_a_name_that_did_not_reach_it_is_said(self, app, monkeypatch):
+        def refuse(*_):
+            raise Refused("Could not reach opencode")
+
+        monkeypatch.setattr(top, "opencode_api", refuse)
+        app.screen.keys = ["\x15", *"cart", "\r"]
+        press(app, b"\x1br")
+        assert app.note == "renamed only here: Could not reach opencode"
+
+    def test_stopping_says_what_it_does_and_how_to_go_on(self, app, monkeypatch):
+        said = []
+        monkeypatch.setattr(app, "confirm", lambda title, body: said.append(body) or True)
+        press(app, b"\x1bs")
+        assert said == ["Ends its turn and closes its terminal. The session can be resumed."]
+        assert app.note.endswith("opencode --session a")
+
+    def test_the_note_after_it_ended_names_it(self, app, pane):
+        press(app, RIGHT)
+        pane.alive = False
+        app.type(b"x")
+        assert app.note.startswith("opencode has ended here")
 
 
 def test_a_faded_text_is_grey_and_a_coloured_one_is_dimmer():

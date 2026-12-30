@@ -16,6 +16,7 @@ from agent_village.hookinstall import (
     CURSOR_EVENTS,
     CURSOR_FORBIDDEN,
     MARKER,
+    main,
     plan_claude,
     plan_cursor,
 )
@@ -231,3 +232,64 @@ class TestInstallerCli:
         assert rc == 2
         assert cursor.read_text() == "{ this is not json"
         assert "refusing" in capsys.readouterr().err
+
+
+class TestOpencodePlugin:
+    """opencode loads whatever folder is in its plugin directory, so installing is a link to ours."""
+
+    @pytest.fixture
+    def plugins(self, tmp_path) -> Path:
+        return tmp_path / "config" / "opencode" / "plugins"
+
+    def install(self, plugins: Path, *more: str) -> int:
+        return main(["--skip-claude", "--skip-cursor", "--opencode-plugins", str(plugins), *more])
+
+    def test_what_is_linked_is_a_plugin_with_both_parts(self, plugins):
+        assert self.install(plugins) == 0
+        assert {p.name for p in (plugins / "agent-village").iterdir()} == {"server.js", "tui.js"}
+
+    def test_installing_twice_changes_nothing(self, plugins, capsys):
+        self.install(plugins)
+        assert self.install(plugins) == 0
+        assert "already up to date" in capsys.readouterr().out
+        assert len(list(plugins.iterdir())) == 1
+
+    def test_a_link_to_a_checkout_that_is_gone_is_replaced(self, plugins, tmp_path):
+        plugins.mkdir(parents=True)
+        (plugins / "agent-village").symlink_to(tmp_path / "old-checkout")
+        self.install(plugins)
+        assert (plugins / "agent-village" / "server.js").exists()
+
+    def test_uninstall_takes_only_our_link_and_leaves_the_plugin_itself(self, plugins):
+        self.install(plugins)
+        (plugins / "mine.js").write_text("")
+        plugin = (plugins / "agent-village").resolve()
+        assert self.install(plugins, "--uninstall") == 0
+        assert [p.name for p in plugins.iterdir()] == ["mine.js"]
+        assert (plugin / "server.js").exists()
+
+    def test_uninstall_without_an_install_is_fine(self, plugins):
+        assert self.install(plugins, "--uninstall") == 0
+        assert not plugins.exists()
+
+    def test_dry_run_only_says_what_it_would_do(self, plugins, capsys):
+        assert self.install(plugins, "--dry-run") == 0
+        assert "would link" in capsys.readouterr().out
+        assert not plugins.exists()
+
+    def test_something_else_by_that_name_is_left_alone(self, plugins, capsys):
+        (plugins / "agent-village").mkdir(parents=True)
+        assert self.install(plugins) == 2
+        assert "refusing" in capsys.readouterr().err
+        assert not (plugins / "agent-village").is_symlink()
+
+    def test_a_script_from_elsewhere_brings_no_plugin_and_leaves_no_dead_link(self, plugins, tmp_path, capsys):
+        script = tmp_path / "village-emit.sh"
+        script.write_text("")
+        assert self.install(plugins, "--script", str(script)) == 0
+        assert "there is no plugin" in capsys.readouterr().out
+        assert not plugins.exists()
+
+    def test_it_can_be_skipped(self, plugins):
+        self.install(plugins, "--skip-opencode")
+        assert not plugins.exists()

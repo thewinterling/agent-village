@@ -14,6 +14,7 @@ import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -131,7 +132,7 @@ def create_app(config: VillageConfig | None = None, *, max_fps: float = 10.0) ->
     async def stop_agent(session_id: str, request: Request) -> JSONResponse:
         try:
             guard(request)
-            pid = village.stop_agent(session_id)
+            pid = await run_in_threadpool(village.stop_agent, session_id)  # it may have to wait for opencode
         except Refused as refused:
             return JSONResponse({"error": refused.reason}, status_code=refused.status)
         return JSONResponse({"ok": True, "pid": pid, "signalled": session_id})
