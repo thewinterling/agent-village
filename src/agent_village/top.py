@@ -315,8 +315,16 @@ def format_row(cells: list[str], widths: list[int]) -> str:
 
 
 #: Span styles for the drawer's own lines, in the same shape as the terminal's (see screen.py).
+TEXT = {"fg": 252}
 DIM = {"fg": 244}
-HEAD = {"b": 1, "fg": 244}
+HEAD = {"b": 1, "fg": 110}
+#: Behind the selected row. A white one would outshine everything else.
+BAR = {"bg": 238}
+
+
+def state_style(state: str | None) -> dict:
+    rgb = STATE_COLOUR.get(state or "")
+    return TEXT if rgb is None else {"fg": xterm256(rgb)}
 
 
 def faded(span: dict) -> dict:
@@ -389,29 +397,37 @@ def complete_folder(text: str) -> str:
 
 def detail_lines(d: dict, width: int) -> list[Line]:
     """The drawer as styled lines: who the agent is, then its terminal, newest at the bottom."""
+    return fact_lines(d, width) + chat_lines(d, width)
+
+
+def fact_lines(d: dict, width: int) -> list[Line]:
+    """What there is to know about an agent."""
     width = max(20, width)
     out: list[Line] = []
 
-    def para(text: str, style: dict | None = None, indent: str = "") -> None:
+    def para(text: str, style: dict = TEXT, indent: str = "") -> None:
         for line in textwrap.wrap(text, width, initial_indent=indent, subsequent_indent=" " * len(indent)) or [""]:
-            out.append([{"t": line, **(style or {})}])
+            out.append([{"t": line, **style}])
 
-    para(d.get("name") or d.get("sessionId", ""), {"b": 1})
-    if d.get("subtitle"):
-        para(d["subtitle"], DIM)
-    chips = [f"{d.get('state')}{' (inferred)' if d.get('waitingInferred') else ''} · {dur(d.get('stateAgeS') or 0)}"]
-    spent = tokens(int(d.get("tokensIn") or 0) + int(d.get("tokensOut") or 0))
-    chips += [c for c in (d.get("account"), d.get("source"), d.get("model"), d.get("permissionMode")) if c]
-    chips.append(f"{spent} tokens")
+    colour = state_style(d.get("state"))
+    para(d.get("name") or d.get("sessionId", ""), {**TEXT, "b": 1})
+    about = [d.get("account"), d.get("source"), d.get("model"), d.get("permissionMode")]
+    about.append(f"{tokens(int(d.get('tokensIn') or 0) + int(d.get('tokensOut') or 0))} tokens")
     if d.get("isSubagent"):
-        chips.append(f"subagent: {d['agentType']}" if d.get("agentType") else "subagent")
-    rgb = STATE_COLOUR.get(d.get("state") or "")
-    colour = {"fg": xterm256(rgb)} if rgb is not None else None
-    para("  ".join(chips), colour)
+        about.append(f"subagent: {d['agentType']}" if d.get("agentType") else "subagent")
+    state = [
+        {"t": f"● {d.get('state')}{' (inferred)' if d.get('waitingInferred') else ''}", **colour, "b": 1},
+        {"t": f" {dur(d.get('stateAgeS') or 0)}", **colour},
+        {"t": "   " + " · ".join(a for a in about if a), **DIM},
+    ]
+    out += wrap(state, width)
     if d.get("why"):
         para(d["why"], colour)
+    if d.get("subtitle"):
+        para(d["subtitle"], DIM)
     if d.get("cwd"):
-        para(d["cwd"] + (f"  on {d['gitBranch']}" if d.get("gitBranch") else ""), DIM)
+        branch = [{"t": f"  on {d['gitBranch']}", **HEAD, "b": 0}] if d.get("gitBranch") else []
+        out += wrap([{"t": d["cwd"], **DIM}, *branch], width)
 
     if d.get("prLinks"):
         out += [[], [{"t": f"MERGE REQUESTS ({len(d['prLinks'])})", **HEAD}]]
@@ -419,36 +435,46 @@ def detail_lines(d: dict, width: int) -> list[Line]:
             para(f"  {'!' + str(p['number']) if p.get('number') else 'MR'}  {p.get('url')}")
     if d.get("recentTools"):
         out += [[], [{"t": "RECENT TOOLS", **HEAD}]]
-        for tool in d["recentTools"][-5:]:
-            failed = "" if tool.get("ok") is not False else "  failed"
-            out.append(
-                [{"t": fit(f"  {tool.get('name')}  {tool.get('detail') or ''}".rstrip() + failed, width).rstrip()}]
-            )
+        recent = d["recentTools"][-5:]
+        column = min(12, max(len(tool.get("name") or "") for tool in recent))
+        for tool in recent:
+            name = (tool.get("name") or "").ljust(column)
+            failed = [{"t": "  failed", **state_style("failed")}] if tool.get("ok") is False else []
+            room = max(1, width - len(name) - 4 - 8 * len(failed))
+            detail = {"t": "  " + fit(tool.get("detail") or "", room).rstrip(), **DIM}
+            out.append(wrap([{"t": "  " + name, **TEXT}, detail, *failed], width)[0])
     if d.get("filesTouched"):
         out += [[], [{"t": "FILES TOUCHED", **HEAD}]]
         for path in d["filesTouched"][-5:]:
-            para("  " + path)
+            para("  " + path, DIM)
     if d.get("resumeCommand"):
         out += [[], [{"t": "RESUME", **HEAD}]]
-        para("  " + d["resumeCommand"])
+        para("  " + d["resumeCommand"], DIM)
     if not d.get("canPrompt") and d.get("promptBlockedReason"):
         out.append([])
         para("prompt: " + d["promptBlockedReason"], DIM)
     if not d.get("canStop") and d.get("stopBlockedReason"):
         para("stop: " + d["stopBlockedReason"], DIM)
-    out += [[], [{"t": d.get("sessionId", ""), **DIM}]]
+    if d.get("sessionId", "") not in (d.get("resumeCommand") or ""):
+        out += [[], [{"t": d["sessionId"], **DIM}]]
+    return out
 
+
+def chat_lines(d: dict, width: int) -> list[Line]:
+    """What it shows in its terminal, under a heading. Without any of that, its last prompt."""
+    width = max(20, width)
     screen = d.get("screen") or {}
     if screen.get("lines"):
         head = "TERMINAL" if screen.get("source") == "tmux" else "TERMINAL (rebuilt from the transcript)"
-        out.append([])
-        para(head, HEAD)
-        for line in screen["lines"]:
-            out += fold(line, width)
-    elif d.get("lastPrompt"):
-        out += [[], [{"t": "LAST PROMPT", **HEAD}]]
-        para(d["lastPrompt"], None, "  ")
-    return out
+        return [
+            [],
+            *wrap([{"t": head, **HEAD}], width),
+            *(row for line in screen["lines"] for row in fold(line, width)),
+        ]
+    if d.get("lastPrompt"):
+        text = textwrap.wrap(d["lastPrompt"], width, initial_indent="  ", subsequent_indent="  ")
+        return [[], [{"t": "LAST PROMPT", **HEAD}], *([{"t": line, **TEXT}] for line in text)]
+    return []
 
 
 def xterm256(rgb: int) -> int:
@@ -768,7 +794,7 @@ class Top:
 
     def _header(self, width: int) -> None:
         s = self.screen
-        s.addstr(0, 0, " Agent Village ", curses.A_BOLD | curses.A_REVERSE)
+        s.addstr(0, 0, " Agent Village ", curses.A_BOLD | self.colour.get("frame", 0))
         x = 16
         for group in self.groups:
             if group["count"] and x < width - 24:
@@ -821,7 +847,7 @@ class Top:
         gap = 1 if total < room else 0  # set apart from the agents when there is room
         for i, row in enumerate(self.new_rows, start=len(lines) - top):
             if i < room:
-                attr = curses.A_REVERSE if self.selected == row else dim
+                attr = self._bar(TEXT) if self.selected == row else dim
                 s.addstr(y + 1 + i + gap, x, fit(f"+ new {NEW_ROWS[row]} session", w), attr)
         subagents = Counter(a.get("parentSessionId") for a in self.agents if a.get("state") != "gone")
         shown = sum(r.get("group") == "sleeping" for r in lines)
@@ -834,13 +860,15 @@ class Top:
                 continue
             cells = row_cells(agent, now, subagents[agent["sessionId"]])
             colour = self.colour.get(agent.get("state"), 0)
-            attr = curses.A_REVERSE if agent["sessionId"] == self.selected else 0
+            text = dim if agent.get("group") == "sleeping" else 0
+            if agent["sessionId"] == self.selected:
+                text, colour = self._bar(TEXT), self._bar(state_style(agent.get("state")))
             if agent.get("state") == "waiting" or agent.get("unread"):  # the ones that need you stand out
-                s.addstr(i, x, format_row(cells, widths), attr | curses.A_BOLD | colour)
+                s.addstr(i, x, format_row(cells, widths), curses.A_BOLD | colour)
                 continue
-            s.addstr(i, x, format_row(cells, widths), attr or (dim if agent.get("group") == "sleeping" else 0))
+            s.addstr(i, x, format_row(cells, widths), text)
             # The state cell in its colour, the way the web list draws a coloured dot.
-            s.addstr(i, x, fit(cells[0], widths[0]), attr | colour)
+            s.addstr(i, x, fit(cells[0], widths[0]), colour)
 
     def _detail(self, y: int, x: int, h: int, w: int) -> None:
         """The selected agent's drawer."""
@@ -851,7 +879,14 @@ class Top:
                     detail = {**detail, "screen": {"source": "tmux", "lines": frame.lines}}
                 else:
                     self.preview, self._next_detail = None, 0  # it closed, so the daemon has to tell what is left
-            lines = detail_lines(detail, w)
+            if self.focus_detail:
+                lines = detail_lines(detail, w)
+            else:
+                # The facts stay on top, and the chat gets what is left, or half the room if that is more.
+                facts, chat = fact_lines(detail, w), chat_lines(detail, w)
+                facts = facts[: h - min(len(chat), h // 2)]
+                heading, newest = chat[:2], chat[2:][-max(1, h - len(facts) - 2) :]
+                lines = facts + heading + [[faded(span) for span in row] for row in newest]
         else:
             program = NEW_ROWS.get(self.selected)
             text = f"alt + → asks for a folder and starts {program} there." if program else "loading…"
@@ -873,8 +908,13 @@ class Top:
             for span in line:
                 text = span["t"][: x + w - col]
                 with contextlib.suppress(curses.error):  # wide characters can run off the end of the window
-                    self.screen.addstr(y + i, col, text, self._attr(span if self.focus_detail else faded(span)))
+                    self.screen.addstr(y + i, col, text, self._attr(span))
                 col += len(text)
+
+    def _bar(self, style: dict) -> int:
+        """The selected row's look. White on black turned around where there are not enough colours."""
+        bar = self._attr({**style, **BAR})
+        return bar | curses.A_BOLD if bar else curses.A_REVERSE
 
     def _attr(self, span: dict) -> int:
         """A span's style as a curses attribute. Colour pairs are made on first use."""
@@ -1129,7 +1169,7 @@ class Top:
             ]
             for i, line in enumerate([*field, "", *names, *blank, ""], start=1):
                 chosen = names and i == 3 + picked - top
-                s.addstr(y + i, x + 1, fit(" " + line, w - 2), curses.A_REVERSE if chosen else 0)
+                s.addstr(y + i, x + 1, fit(" " + line, w - 2), self._bar(TEXT) if chosen else 0)
             hint = "esc or alt+← close   enter open   ↑↓ pick"
             s.addstr(y + rows + 4, x + 1, fit(" " + hint, w - 2), curses.A_BOLD | self.colour.get("frame", 0))
             curses.curs_set(1)
