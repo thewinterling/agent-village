@@ -128,6 +128,37 @@ class TestTheRecordedSession:
         assert (agent.tokens_in, agent.tokens_out) == (sum(t["input"] for t in steps), sum(t["output"] for t in steps))
 
 
+class TestTheTurnOfAParent:
+    """A subagent runs in the background. The turn that started it ends at once and goes on when it reports back."""
+
+    CHILD = {"session_id": "ses_child", "parent_id": "ses_oc"}  # noqa: RUF012
+
+    def started(self, *more: str) -> World:
+        return told(
+            opencode_line("session.inbox.enqueued", prompt="go"),
+            opencode_line("session.created", **self.CHILD),
+            opencode_line("session.execution.started", **self.CHILD),
+            opencode_line("session.execution.succeeded"),
+            *more,
+        )
+
+    def test_it_works_for_as_long_as_its_subagent_does(self):
+        parent = self.started().agents["ses_oc"]
+        assert (parent.group, parent.unread) == (Group.WORKING, False)
+
+    def test_it_is_finished_once_it_has_heard_back(self):
+        parent = self.started(
+            opencode_line("session.execution.succeeded", **self.CHILD),
+            opencode_line("session.execution.started"),
+            opencode_line("session.execution.succeeded"),
+        ).agents["ses_oc"]
+        assert (parent.state, parent.group) == (AgentState.DONE, Group.NEEDS_YOU)
+
+    def test_interrupting_it_yourself_makes_it_idle_all_the_same(self):
+        parent = self.started(opencode_line("session.execution.interrupted", reason="user")).agents["ses_oc"]
+        assert parent.group is Group.IDLE
+
+
 class TestTokens:
     def test_cached_input_is_left_out_and_reasoning_is_output_as_for_claude(self):
         tokens = {"input": 100, "output": 20, "reasoning": 5, "cache": {"read": 9000, "write": 40}}
@@ -598,6 +629,18 @@ class TestTerminals:
         machine.shows(CHILD)
         village.poll_once(THEN)
         assert self.pids(village) == {SHOP: None, SECOND: None, CHILD: None}
+
+    @pytest.mark.parametrize("later", [timedelta(0), timedelta(minutes=2)])
+    def test_a_finished_subagent_you_look_at_does_not_come_back(self, machine, village, later):
+        child = {"session_id": CHILD, "parent_id": SHOP}
+        machine.spool(opencode_line("session.created", THEN, **child))
+        machine.spool(opencode_line("session.execution.succeeded", THEN, **child))
+        village.poll_once(THEN)
+        village.poll_once(THEN + later)
+        machine.shows(CHILD)
+        village.poll_once(THEN + later)
+        agent = village.world.agents.get(CHILD)
+        assert agent is None or agent.state is AgentState.GONE
 
     @pytest.mark.parametrize(("status", "state"), [("waiting", "waiting"), ("busy", "working")])
     def test_a_restart_finds_it_in_the_middle_of_its_turn(self, machine, saved, status, state):

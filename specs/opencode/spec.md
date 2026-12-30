@@ -13,7 +13,7 @@ An opencode session is a full member of the village. All three views show it nex
 - **State:** working, waiting, compacting, finished and failed come from what opencode reports. Nothing is guessed.
 - **Waiting:** a permission prompt and a question both count, and the views say what is asked. With several open at once the session waits until the last one is answered.
 - **Interrupting** a turn yourself makes a session idle, not unread. A turn that the server cut short has failed, and says so.
-- **Subagents** fold into their parent. A question from one makes the parent need you, because it is asked in the parent's terminal.
+- **Subagents** fold into their parent. A question from one makes the parent need you, because it is asked in the parent's terminal. While one is at work the parent is Working too, since it goes on by itself once the subagent reports back.
 - **Names:** the title opencode gave it. Renaming in `agent-top` renames it in opencode too. Renaming in opencode wins over an older name from the village. No titles are generated for opencode sessions, so their prompts go to no other model.
 - **Tokens** count in the row, the drawer and the usage chart, once each, also across a restart of the daemon.
 - **Every saved session** is there after a start, for as long as opencode lists it. Archiving or deleting one in opencode takes it out of the village. Archived runs (`opencode run --archived`) never appear.

@@ -340,6 +340,13 @@ def apply(world: World, event: VillageEvent, config: ReducerConfig = DEFAULT_CON
             if agent.state not in _FINISHED and agent.state is not AgentState.SPAWNING:
                 agent = _finish(agent, AgentState.DONE, ts)
 
+        case EventKind.TURN_END if agent.source is Source.OPENCODE and any(
+            child.state in MID_TURN for child in world.children(agent.session_id)
+        ):
+            # Its subagents run in the background, and the next one to report back starts it again.
+            said = event.text or agent.last_assistant
+            agent = _set_state(agent, AgentState.WORKING, ts, last_assistant=said, **_TURN_OVER)
+
         case EventKind.TURN_END:
             agent = _finish(agent, AgentState.DONE, ts, last_assistant=event.text or agent.last_assistant)
 

@@ -387,7 +387,10 @@ class Village:
         """
         terminals = opencode_terminals(self.config.control)
         for session_id in terminals.keys() - self._terminals.keys():
-            agent = self._departed.pop(session_id, None) or self.world.agents.get(session_id)
+            agent = self._departed.get(session_id) or self.world.agents.get(session_id)
+            if agent and agent.is_subagent:
+                continue
+            self._departed.pop(session_id, None)
             if agent is None:
                 self._read_in(session_id, now)
             elif agent.state is AgentState.GONE or session_id not in self.world.agents:

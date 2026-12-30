@@ -135,6 +135,7 @@ None.
 - The terminal file takes waiting and busy from opencode's session data as well as from the tab, since tabs can be switched off.
 - A fork copies the steps of the original with their tokens. Steps from before the session was created do not count.
 - A dismissed session comes back when a terminal newly shows it, as a Claude session does when it is resumed.
+- A parent counts as working while one of its subagents is. opencode runs them all in the background, so each one made the parent look finished and rang the bell.
 - The `SRC` column of `agent-top` went from 6 to 8, since "opencode" was cut off.
 
 ## Execution checklist
