@@ -149,11 +149,19 @@ describe("the terminal part", () => {
   const file = () => join(home, ".agent-village/opencode", `${process.pid}.json`);
   const read = () => JSON.parse(readFileSync(file(), "utf8"));
 
-  /** A terminal whose route and tabs the test changes. */
-  async function open(ui) {
+  /** A terminal whose route and tabs the test changes. `sessions` is what opencode knows without tabs. */
+  async function open(ui, sessions = {}) {
     vi.useFakeTimers({ now: 5000 });
     const { default: plugin } = await import("../../hooks/opencode/tui.js");
     return plugin.setup({
+      data: {
+        session: {
+          family: (id) => (sessions[id] ? Object.keys(sessions) : undefined),
+          status: (id) => sessions[id]?.status ?? "idle",
+          permission: { list: (id) => sessions[id]?.permissions },
+          form: { list: (id) => sessions[id]?.forms },
+        },
+      },
       ui: {
         router: { current: () => ui.route },
         tabs: { enabled: () => ui.tabs !== undefined, list: () => ui.tabs },
@@ -173,6 +181,17 @@ describe("the terminal part", () => {
     ui.tabs = [{ sessionID: SHOP }];
     vi.advanceTimersByTime(250);
     expect(read()).toMatchObject({ status: "idle", statusUpdatedAt: 5500 });
+  });
+
+  it.each([
+    ["waiting", { [SHOP]: { status: "running", permissions: [{}] } }],
+    ["waiting", { [SHOP]: { status: "running", permissions: [], forms: [{}] } }],
+    ["waiting", { [SHOP]: { status: "idle" }, ses_child: { status: "running", permissions: [{}] } }],
+    ["busy", { [SHOP]: { status: "running", permissions: [], forms: [] } }],
+    ["idle", { [SHOP]: { status: "idle", permissions: [], forms: [] } }],
+  ])("says it is %s also when opencode is set to show no tabs", async (status, sessions) => {
+    await open({ route: { type: "session", sessionID: SHOP } }, sessions);
+    expect(read().status).toBe(status);
   });
 
   it("follows a switch to another tab, and is gone while no session shows", async () => {

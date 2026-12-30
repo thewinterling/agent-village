@@ -16,7 +16,11 @@ function showing(ctx) {
   if (route.type !== "session") return undefined
   const { sessionID } = route
   const tab = ctx.ui.tabs.enabled() ? ctx.ui.tabs.list().find((t) => t.sessionID === sessionID) : undefined
-  const status = tab?.attention ? "waiting" : tab?.busy ? "busy" : "idle"
+  // The tab knows it all, but tabs can be switched off. Both count subagents, which ask in this terminal too.
+  const { family, status: stateOf, permission, form } = ctx.data.session
+  const all = family(sessionID) ?? [sessionID]
+  const asks = tab?.attention || all.some((id) => permission.list(id)?.length || form.list(id)?.length)
+  const status = asks ? "waiting" : tab?.busy || all.some((id) => stateOf(id) === "running") ? "busy" : "idle"
   return { sessionId: sessionID, status }
 }
 
