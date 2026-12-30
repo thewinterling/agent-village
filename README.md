@@ -61,7 +61,7 @@ Every view sorts the agents the same way, with the last active one on top:
 | **Needs you** | Waits for an answer, or has finished or failed and you have not looked yet. |
 | **Working**   | Gets on without you.                                                      |
 | **Idle**      | Finished, and you have seen it.                                           |
-| **Sleeping**  | Closed. You can resume it for as long as the session is saved.            |
+| **Sleeping**  | Closed. Claude and opencode sessions stay as long as they are saved, and can be resumed. A Cursor agent sleeps an hour after it finished. |
 
 Opening an agent in one view marks it as read in all of them. Subagents are folded into the agent that
 started them, and a question from one puts its parent under **Needs you**.
@@ -77,7 +77,7 @@ agent.
 | `alt+↑` `alt+↓`  | Pick an agent. In a chat, go straight to the next one's.                       |
 | `alt+→` `alt+←`  | Open the chat, go back to the list.                                            |
 | `alt+/`          | Find any session by name, repo or account, also closed and dismissed ones.     |
-| `alt+n`          | New session, of the same kind as the selected one. Asks for the folder.        |
+| `alt+n`          | New session, of the same kind as the selected one. Asks for the folder: `tab` completes it, `↑↓` go through recent ones. |
 | `alt+r`          | Rename.                                                                        |
 | `alt+s` `alt+d`  | Stop, dismiss. Both ask first.                                                 |
 | `alt+z` `alt+e`  | Show all sleeping sessions, show the selected agent's subagents.               |
@@ -85,8 +85,9 @@ agent.
 | `alt+q`          | Quit. Your agents keep running.                                                |
 
 **Typing.** The chat of a session in tmux is its real terminal, so menus, permission prompts, pasting,
-`esc` and `ctrl-c` all work. Three keys are different: `PgUp` and `PgDn` scroll, `←` at an empty prompt
-and `ctrl-z` do nothing. A session outside tmux can only be read, and the title says why.
+`esc` and `ctrl-c` all work. A few keys are different: `PgUp` and `PgDn` scroll until you type something,
+and `←` at an empty prompt and `ctrl-z` do nothing. A session outside tmux can only be read, and the title
+says why.
 
 **Resuming.** Open a sleeping session to read it, and press `enter` to go on. It runs in a tmux window
 of its own, in the folder it was started in.
@@ -132,8 +133,9 @@ resumes it, and to send it a prompt.
 | Accounts                         | yes         | no         | no               |
 
 **opencode** runs all its sessions in one server, and a terminal is only a window onto it. So a turn goes
-on when you close the terminal, and with several tabs you can type into the one that shows. Sessions of
-`opencode mini` can be seen but not typed into. Checked with 2.7.0.
+on when you close the terminal, and with several tabs you can type into the one that shows. Stop ends the turn
+and closes the terminal, while your other sessions go on. A session you archive or delete in opencode leaves
+the village. Sessions of `opencode mini` can be seen but not typed into. Checked with 2.7.0.
 
 ## Good to know
 
