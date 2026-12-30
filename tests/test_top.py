@@ -199,6 +199,27 @@ class TestDetail:
         assert "/work/shop" in text
         assert "  Bash  make  failed" in text
 
+    def test_a_failed_tool_and_the_state_stand_out(self):
+        tools = [{"name": "Bash", "detail": "make", "ok": False}, {"name": "Read", "detail": "a.py", "ok": True}]
+        lines = detail_lines({"sessionId": "s", "state": "failed", "stateAgeS": 3, "recentTools": tools}, 60)
+        red = xterm256(top.STATE_COLOUR["failed"])
+        assert [s["t"].strip() for line in lines for s in line if s.get("fg") == red] == ["● failed", "3s", "failed"]
+
+    def test_tools_line_up_and_a_very_long_name_does_not_push_the_others_away(self):
+        names = ["Bash", "WebFetch", "mcp__some-server__a_very_long_tool_name"]
+        tools = [{"name": name, "detail": "detail", "ok": False} for name in names]
+        text = plain(detail_lines({"sessionId": "s", "recentTools": tools}, 40))
+        assert "  Bash          detail  failed" in text
+        assert "  WebFetch      detail  failed" in text
+        assert max(map(len, text)) <= 40
+
+    def test_the_session_id_is_not_repeated_when_the_resume_command_has_it(self):
+        text = "\n".join(
+            plain(detail_lines({"sessionId": "s-1", "name": "shop", "resumeCommand": "claude --resume s-1"}, 60))
+        )
+        assert text.count("s-1") == 1
+        assert "s-1" in plain(detail_lines({"sessionId": "s-1", "name": "gallery"}, 60))
+
     def test_nothing_is_wider_than_the_pane(self):
         wide = [[{"t": "x" * 50, "b": 1}, {"t": "y" * 50, "fg": 3}]]
         lines = detail_lines({"sessionId": "s", "name": "n " * 80, "screen": {"lines": wide}}, 30)
@@ -1034,6 +1055,61 @@ def test_the_preview_is_faded_until_you_open_the_chat(app, monkeypatch):
     drawn.clear()
     app.draw()
     assert set(drawn) == {None}
+
+
+class TestTheLook:
+    """What is drawn how. The screen has no colours in a test, so they are handed in."""
+
+    BAR = 1 << 24
+
+    @pytest.fixture
+    def drawn(self, app, monkeypatch):
+        drawn = {}
+        draw = app.screen.addstr
+
+        def addstr(y, x, text, attr=0):
+            drawn[text.strip()] = attr
+            draw(y, x, text, attr)
+
+        monkeypatch.setattr(app.screen, "addstr", addstr)
+        return drawn
+
+    def test_the_title_is_no_white_block(self, app, drawn):
+        app.draw()
+        assert not drawn["Agent Village"] & curses.A_REVERSE
+
+    def test_the_selected_row_is_a_quiet_bar_and_a_white_one_only_without_colours(self, app, drawn, monkeypatch):
+        app.draw()
+        row = next(text for text in drawn if text.startswith("working"))
+        assert drawn[row] & curses.A_REVERSE
+        monkeypatch.setattr(app, "_attr", lambda span: self.BAR if span.get("bg") else 0)
+        app.draw()
+        assert drawn[row] & self.BAR and not drawn[row] & curses.A_REVERSE
+        assert not drawn[next(text for text in drawn if text.startswith("done"))] & self.BAR
+
+    def test_a_long_chat_does_not_push_the_details_out_of_view(self, app, pane):
+        pane.frame = Frame(pane.past, cursor_y=199)
+        app.daemon.extra = {"cwd": "/work/shop", "gitBranch": "fix/rounding"}
+        app.poll(force=True)
+        app.draw()
+        assert (
+            app.screen.find("/work/shop  on fix/rounding") < app.screen.find("TERMINAL") < app.screen.find("line 199")
+        )
+
+    def test_long_details_leave_half_the_room_to_the_chat(self, app, pane):
+        pane.frame = Frame(pane.past, cursor_y=199)
+        app.daemon.extra = {"filesTouched": [f"/work/{i}" for i in range(5)], "why": "because " * 200}
+        app.poll(force=True)
+        app.draw()
+        assert app.screen.find("line 199") - app.screen.find("TERMINAL") >= 4
+
+    def test_the_details_keep_their_colours_while_the_chat_is_faded(self, app, pane, monkeypatch):
+        spans = []
+        monkeypatch.setattr(app, "_attr", lambda span: spans.append(span) or 0)
+        pane.frame = Frame([[{"t": "said", "fg": 114, "b": 1}]])
+        app.draw()
+        assert next(s for s in spans if s.get("t") == "a")["b"] == 1
+        assert next(s for s in spans if s.get("t") == "said")["d"] == 1
 
 
 class TestPreview:
