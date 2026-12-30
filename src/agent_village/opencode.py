@@ -14,6 +14,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -39,14 +40,14 @@ _SESSIONS = """
         AND active >= :since AND s.id = coalesce(:session, s.id)
 """
 
-#: Every finished step, those of subagents included.
+#: Every finished step, those of subagents included. A fork begins with copies of steps from before its time.
 _SPENT = """
     SELECT m.session_id, json_extract(m.data, '$.model.id') AS model,
         json_extract(m.data, '$.tokens') AS tokens,
         coalesce(json_extract(m.data, '$.time.completed'), m.time_updated) AS finished
     FROM session_message m JOIN session_v2 s ON s.id = m.session_id
     WHERE m.type IN ('assistant', 'compaction') AND s.time_archived IS NULL
-        AND tokens IS NOT NULL AND finished <= :until AND m.session_id = coalesce(:session, m.session_id)
+        AND tokens IS NOT NULL AND finished BETWEEN s.time_created AND :until AND m.session_id = coalesce(:session, m.session_id)
 """
 
 _MESSAGES = "SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq"
@@ -66,8 +67,14 @@ def _query(sql: str, values: Any) -> list[sqlite3.Row]:
             db.row_factory = sqlite3.Row
             return db.execute(sql, values).fetchall()
     except sqlite3.Error as error:
-        log.warning("cannot read %s, is this opencode version supported? %s", DATABASE, error)
+        _complain(f"cannot read {DATABASE}, is this opencode version supported? {error}")
         return []
+
+
+@cache
+def _complain(problem: str) -> None:
+    """Once for each problem: an open drawer reads every second."""
+    log.warning(problem)
 
 
 def _time(ms: float) -> datetime:
@@ -75,7 +82,10 @@ def _time(ms: float) -> datetime:
 
 
 def _json(text: str | None) -> dict:
-    value = json.loads(text) if text else None
+    try:
+        value = json.loads(text) if text else None
+    except ValueError:
+        return {}
     return value if isinstance(value, dict) else {}
 
 

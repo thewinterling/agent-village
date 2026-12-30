@@ -283,6 +283,13 @@ class TestOpencodePlugin:
         assert "refusing" in capsys.readouterr().err
         assert not (plugins / "agent-village").is_symlink()
 
+    def test_a_script_from_elsewhere_brings_no_plugin_and_leaves_no_dead_link(self, plugins, tmp_path, capsys):
+        script = tmp_path / "village-emit.sh"
+        script.write_text("")
+        assert self.install(plugins, "--script", str(script)) == 0
+        assert "there is no plugin" in capsys.readouterr().out
+        assert not plugins.exists()
+
     def test_it_can_be_skipped(self, plugins):
         self.install(plugins, "--skip-opencode")
         assert not plugins.exists()

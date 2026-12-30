@@ -162,6 +162,8 @@ def link_opencode(plugins: Path, plugin: Path, *, enable: bool = True, dry_run: 
     link = plugins / "agent-village"
     if link.exists() and not link.is_symlink():
         raise FileExistsError(f"{link} is not a link of ours; refusing to touch it")
+    if enable and not plugin.is_dir():
+        return f"skipped, there is no plugin at {plugin}"
     if enable and link.is_symlink() and link.resolve() == plugin:
         return f"already up to date ({link})"
     if not enable and not link.is_symlink():

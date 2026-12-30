@@ -224,6 +224,10 @@ class Village:
         for session_id in self._departed:
             self._departed[session_id] = self.world.agents.get(session_id)
             self.world = self.world.without_agent(session_id)
+        # That a terminal shows one of these is no news. It must not bring back what you dismissed there.
+        known = self._departed.keys() | self.world.agents.keys()
+        terminals = opencode_terminals(self.config.control)
+        self._terminals = {session_id: pid for session_id, pid in terminals.items() if session_id in known}
         self._sync_states(record=False)
         log.info("backfilled %d agents from %d events", len(self.world.agents), len(events))
         return len(self.world.agents)
@@ -291,6 +295,8 @@ class Village:
                     self.world = self.world.with_agent(replace(agent, custom_title=title))
             elif old is None or old.custom_title != agent.custom_title:
                 self._custom_titles[session_id] = agent.custom_title or ""
+                if agent.source is Source.OPENCODE and not agent.custom_title:
+                    self._record_name(agent, "")  # it was renamed there, and the old name must not come back
 
     def _record_backfilled_usage(self, events: list[VillageEvent]) -> None:
         """Keep the usage strip's history across a restart, without doubling it.
@@ -380,9 +386,13 @@ class Village:
         where a session can be typed at, not whether it runs: that happens in opencode's server.
         """
         terminals = opencode_terminals(self.config.control)
-        for session_id in terminals.keys() - self._terminals.keys() - self._departed.keys():
-            if session_id not in self.world.agents:
+        for session_id in terminals.keys() - self._terminals.keys():
+            agent = self._departed.pop(session_id, None) or self.world.agents.get(session_id)
+            if agent is None:
                 self._read_in(session_id, now)
+            elif agent.state is AgentState.GONE or session_id not in self.world.agents:
+                # You dismissed it, and now you opened it again.
+                self.world = self.world.with_agent(replace(agent, state=AgentState.SLEEPING, waiting_reason=None))
         self._terminals = terminals
 
         for agent in list(self.world.agents.values()):
@@ -752,12 +762,15 @@ class Village:
             raise Refused(f"Keep the name under {MAX_CUSTOM_TITLE} characters.", status=400)
         self.world = self.world.with_agent(replace(agent, custom_title=title or None))
         self._custom_titles[session_id] = title
+        self._record_name(agent, title, now)
+
+    def _record_name(self, agent: Agent, title: str, now: datetime | None = None) -> None:
         if self.store:
             self.store.record_events(
                 [
                     VillageEvent(
                         source=agent.source,
-                        session_id=session_id,
+                        session_id=agent.session_id,
                         kind=EventKind.RENAME,
                         ts=now or utcnow(),
                         text=title,

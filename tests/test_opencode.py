@@ -377,6 +377,32 @@ class TestSavedSessions:
         assert village.world.agents == {}
         assert "cannot read" in caplog.text
 
+    @pytest.mark.parametrize("column", ["model", "directory", "title"])
+    def test_nor_is_a_value_it_does_not_understand(self, machine, saved, column):
+        change(saved, f"UPDATE session_v2 SET {column} = 'not json'")
+        assert set(machine.village().world.agents) == {SHOP, SECOND}
+
+    def test_the_log_says_so_once(self, machine, saved, caplog):
+        village = machine.village()
+        change(saved, "ALTER TABLE session_message RENAME TO messages")
+        for _ in range(3):
+            assert village.detail(SHOP)["screen"]["lines"] == []
+        assert caplog.text.count("cannot read") == 1
+
+    def test_a_fork_has_not_spent_what_it_was_copied_from(self, machine, saved):
+        """opencode copies the steps with their tokens and times. The fork itself began later."""
+        change(saved, f"UPDATE session_v2 SET time_created = {THEN.timestamp() * 1000} WHERE id = '{SECOND}'")
+        assert machine.village().world.agents[SECOND].tokens_in == 0
+
+    def test_a_name_from_opencode_still_wins_after_a_restart(self, machine, saved):
+        village = machine.village()
+        village.rename_agent(SHOP, "mine")
+        change(saved, f"UPDATE session_v2 SET title = 'theirs' WHERE id = '{SHOP}'")
+        machine.spool(opencode_line("session.renamed", THEN, session_id=SHOP, title="theirs"))
+        village.poll_once(THEN)
+        assert village.world.agents[SHOP].display_name() == "theirs"
+        assert machine.village().world.agents[SHOP].display_name() == "theirs"
+
     def test_reading_leaves_the_database_alone(self, machine, saved):
         before = saved.read_bytes()
         machine.village().detail(SHOP)
@@ -536,6 +562,26 @@ class TestTerminals:
         for later in (1, 60, 120):
             village.poll_once(THEN + timedelta(seconds=later))
         assert SHOP not in village.world.agents
+
+    def test_also_after_a_restart(self, machine, village):
+        village.dismiss_agent(SHOP, THEN)
+        village.poll_once(THEN)
+        restarted = machine.village()
+        restarted.poll_once(THEN)
+        assert SHOP not in restarted.world.agents
+
+    @pytest.mark.parametrize("later", [timedelta(seconds=1), timedelta(minutes=2)])
+    def test_opening_a_dismissed_one_brings_it_back(self, machine, saved, later):
+        village = machine.village()
+        village.dismiss_agent(SHOP, THEN)
+        village.poll_once(THEN + later)
+        machine.shows(SHOP)
+        village.poll_once(THEN + later)
+        agent = village.world.agents[SHOP]
+        assert (agent.state, agent.pid, agent.display_name()) == (AgentState.DONE, TERMINAL, "two")
+        machine.closes()
+        village.poll_once(THEN + later)
+        assert SHOP in machine.village().world.agents
 
     def test_a_session_nobody_told_about_is_read_in_once_it_shows(self, machine, saved):
         """As for a fork, or one that was brought back from the archive."""

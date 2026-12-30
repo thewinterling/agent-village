@@ -4,9 +4,10 @@ Three vocabularies arrive here and only one leaves. Everything in this module is
 of a spool line, which is what makes the whole pipeline testable from recorded fixtures.
 
 Field names were taken from the Claude Code and Cursor hook references, and for opencode from our own
-plugin in `hooks/opencode`. The first two are external schemas outside our control, so every lookup is defensive: an unknown event yields `[]` rather
-than an exception, and a missing field yields `None` rather than a `KeyError`. A hook payload
-that changes shape upstream must degrade the village, never crash the daemon.
+plugin in `hooks/opencode`. All of it follows external schemas outside our control, so every lookup is
+defensive: an unknown event yields `[]` rather than an exception, and a missing field yields `None`
+rather than a `KeyError`. A hook payload that changes shape upstream must degrade the village, never
+crash the daemon.
 """
 
 from __future__ import annotations
