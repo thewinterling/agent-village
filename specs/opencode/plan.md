@@ -132,6 +132,9 @@ None.
 - `_sync_terminals` remembers which terminal a session was last in. The plugin removes its file shortly before the process exits, and a poll in between took closing for a tab switch.
 - A step that is cut short carries tokens in `session.step.failed`. The end-to-end totals were one step short without it.
 - Before typing, the daemon also asks the terminal file whether anything is open. After a restart it does not know how many questions there are.
+- The terminal file takes waiting and busy from opencode's session data as well as from the tab, since tabs can be switched off.
+- A fork copies the steps of the original with their tokens. Steps from before the session was created do not count.
+- A dismissed session comes back when a terminal newly shows it, as a Claude session does when it is resumed.
 - The `SRC` column of `agent-top` went from 6 to 8, since "opencode" was cut off.
 
 ## Execution checklist

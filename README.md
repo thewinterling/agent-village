@@ -273,8 +273,8 @@ inferred one gets `?`.
 ## Tests
 
 ```bash
-.venv/bin/pytest          # 618 tests
-cd web && npx vitest run  # 131 tests
+.venv/bin/pytest          # 629 tests
+cd web && npx vitest run  # 136 tests
 ```
 
 CI (`.github/workflows/ci.yml`) runs both suites plus the web build, the pre-commit hooks
