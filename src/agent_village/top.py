@@ -441,7 +441,7 @@ def fact_lines(d: dict, width: int) -> list[Line]:
             name = (tool.get("name") or "").ljust(column)
             failed = [{"t": "  failed", **state_style("failed")}] if tool.get("ok") is False else []
             room = max(1, width - len(name) - 4 - 8 * len(failed))
-            detail = {"t": "  " + fit(tool.get("detail") or "", room).rstrip(), **DIM}
+            detail = {"t": "  " + fit(" ".join((tool.get("detail") or "").split()), room).rstrip(), **DIM}
             out.append(wrap([{"t": "  " + name, **TEXT}, detail, *failed], width)[0])
     if d.get("filesTouched"):
         out += [[], [{"t": "FILES TOUCHED", **HEAD}]]

@@ -213,6 +213,10 @@ class TestDetail:
         assert "  WebFetch      detail  failed" in text
         assert max(map(len, text)) <= 40
 
+    def test_a_command_of_several_lines_stays_on_one(self):
+        tools = [{"name": "Bash", "detail": "cd shop\n\tmake <<'E'\r\nx\nE", "ok": True}]
+        assert "  Bash  cd shop make <<'E' x E" in plain(detail_lines({"sessionId": "s", "recentTools": tools}, 60))
+
     def test_the_session_id_is_not_repeated_when_the_resume_command_has_it(self):
         text = "\n".join(
             plain(detail_lines({"sessionId": "s-1", "name": "shop", "resumeCommand": "claude --resume s-1"}, 60))
