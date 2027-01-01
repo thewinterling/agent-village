@@ -71,10 +71,12 @@ ECHO_S = 0.02
 ALT_UP, ALT_DOWN, ALT_RIGHT, ALT_LEFT = (b"\x1b[1;3" + arrow for arrow in (b"A", b"B", b"C", b"D"))
 #: What curses calls them.
 ALT_ARROW_NAMES = {b"kUP3": ALT_UP, b"kDN3": ALT_DOWN, b"kRIT3": ALT_RIGHT, b"kLFT3": ALT_LEFT}
-ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduqazemkj/")
+LETTERS = "nrsduqazemkj/"
+ALT_LETTERS = tuple(f"\x1b{c}".encode() for c in LETTERS)
 ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_K, ALT_J, ALT_SLASH = ALT_LETTERS
 #: The ones a live chat keeps. There is nothing further right, so the agent gets that arrow.
-OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazemkj/])")
+#: The two that scroll are held down, so several may come at once.
+OURS = re.compile(rf"(?:\x1b[kj])+|\x1b(?:\[1;3[ABD]|[{LETTERS}])".encode())
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
 SCROLLS = re.compile(rb"(?:\x1b\[[56]~)+")
@@ -969,7 +971,7 @@ class Top:
         self.screen.timeout(0)
         try:
             # Up to the letter and no further: the next key of one held down may be there already.
-            while b"\x1b" + rest.encode() not in ALT_LETTERS and not rest.endswith("\x1b[201~"):
+            while not (len(rest) == 1 and rest in LETTERS or rest.endswith("\x1b[201~")):
                 if rest == "[200~":
                     self.screen.timeout(500)  # a long paste arrives in pieces
                 more = self.screen.get_wch()
@@ -1066,9 +1068,10 @@ class Top:
         elif key == ALT_M:
             self.muted = not self.muted
             self.note = "muted. alt+m turns the bell back on." if self.muted else "the bell is on."
-        elif key in (ALT_K, ALT_J):
-            if self.focus_detail:
-                self._wheel(-1 if key == ALT_K else 1, 1)
+        elif key.startswith((ALT_K, ALT_J)):
+            lines = key.count(ALT_J) - key.count(ALT_K)
+            if lines and self.focus_detail:
+                self._wheel(lines, 1)
         elif key not in ALT_LETTERS:
             self._go(key)
         elif not agent:

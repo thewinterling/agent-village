@@ -584,6 +584,13 @@ class TestInsideAnAgentsTerminal:
         app.type(b"a" + LINE_UP + LINE_DOWN + b"b")
         assert pane.sent == b"ab"
 
+    def test_a_key_held_down_while_it_was_busy_scrolls_all_the_way(self, app, pane):
+        pane.frame = replace(pane.frame, alternate=True)
+        press(app, RIGHT)
+        app.draw()
+        app.type(LINE_UP * 2000)
+        assert (pane.wheeled, pane.sent) == ([-2000], b"")
+
     def test_shift_arrows_are_the_agents(self, app, pane):
         press(app, RIGHT)
         app.draw()
