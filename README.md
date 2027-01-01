@@ -76,6 +76,7 @@ agent.
 | `alt+a`          | Open the next agent that needs you.                                            |
 | `alt+↑` `alt+↓`  | Pick an agent. In a chat, go straight to the next one's.                       |
 | `alt+→` `alt+←`  | Open the chat, go back to the list.                                            |
+| `alt+k` `alt+j`  | Scroll the open chat up or down, a line at a time.                             |
 | `alt+/`          | Find any session by name, repo or account, also closed and dismissed ones.     |
 | `alt+n`          | New session, of the same kind as the selected one. Asks for the folder: `tab` completes it, `↑↓` go through recent ones. |
 | `alt+r`          | Rename.                                                                        |
@@ -88,8 +89,8 @@ agent.
 `esc` and `ctrl-c` all work, except that `←` at an empty prompt and `ctrl-z` do nothing. A session outside tmux
 can only be read, and the title says why.
 
-**Scrolling.** Use the mouse wheel, `shift+↑` and `shift+↓` for a line, or `PgUp` and `PgDn` for a page. Typing
-or scrolling back down returns to now. A full-screen program like opencode gets these keys and the wheel itself.
+**Scrolling.** Use the mouse wheel, `alt+k` and `alt+j` for a line, or `PgUp` and `PgDn` for a page. Typing
+or scrolling back down returns to now. A full-screen program like opencode scrolls itself, in steps of its own.
 To select text with the mouse, hold `shift` while you drag.
 
 **Resuming.** Open a sleeping session to read it, and press `enter` to go on. It runs in a tmux window

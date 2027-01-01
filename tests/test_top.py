@@ -478,7 +478,8 @@ def press(app, *keys) -> None:
 
 
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
-SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
+LINE_UP, LINE_DOWN = b"\x1bk", b"\x1bj"
+SHIFT_UP = b"\x1b[1;2A"
 #: A mouse as terminals report it, in the newer form and in the one tmux uses for some: the button, then where it is.
 WHEEL_UP, WHEEL_DOWN = b"\x1b[<64;10;5M", b"\x1b[<65;10;5M"
 OLD_WHEEL_UP, OLD_WHEEL_DOWN = b"\x1b[M`*%", b"\x1b[Ma*%"
@@ -552,9 +553,9 @@ class TestInsideAnAgentsTerminal:
 
     @pytest.mark.parametrize(
         ("up", "down", "lines"),
-        [(SHIFT_UP, SHIFT_DOWN, 1), (WHEEL_UP, WHEEL_DOWN, 3), (OLD_WHEEL_UP, OLD_WHEEL_DOWN, 3)],
+        [(LINE_UP, LINE_DOWN, 1), (WHEEL_UP, WHEEL_DOWN, 3), (OLD_WHEEL_UP, OLD_WHEEL_DOWN, 3)],
     )
-    def test_shift_arrows_and_the_wheel_scroll_by_lines(self, app, pane, up, down, lines):
+    def test_alt_k_and_j_and_the_wheel_scroll_by_lines(self, app, pane, up, down, lines):
         pane.frame = Frame(pane.past, cursor_y=199, cursor_x=3)
         press(app, RIGHT)
         app.draw()
@@ -577,14 +578,27 @@ class TestInsideAnAgentsTerminal:
         assert pane.sent == b"ab"
         assert app.follow
 
-    def test_a_full_screen_program_gets_the_wheel_and_shift_arrows_itself(self, app, pane):
+    def test_scrolling_right_after_typing_sends_only_what_was_typed(self, app, pane):
+        press(app, RIGHT)
+        app.draw()
+        app.type(b"a" + LINE_UP + LINE_DOWN + b"b")
+        assert pane.sent == b"ab"
+
+    def test_shift_arrows_are_the_agents(self, app, pane):
+        press(app, RIGHT)
+        app.draw()
+        app.type(SHIFT_UP)
+        assert (pane.sent, app.follow) == (SHIFT_UP, True)
+
+    def test_a_full_screen_program_is_scrolled_with_its_own_wheel(self, app, pane):
         pane.frame = replace(pane.frame, alternate=True)
         press(app, RIGHT)
         app.draw()
         app.type(WHEEL_UP + WHEEL_UP)
         app.type(OLD_WHEEL_DOWN)
-        app.type(SHIFT_UP)
-        assert (pane.wheeled, pane.sent, app.follow) == ([-2, 1], SHIFT_UP, True)
+        app.type(LINE_UP)
+        app.type(LINE_DOWN)
+        assert (pane.wheeled, pane.sent, app.follow) == ([-2, 1, -1, 1], b"", True)
 
     @pytest.mark.parametrize("cut", range(1, len(WHEEL_UP)))
     def test_a_mouse_report_that_arrives_in_two_parts_is_read_as_one(self, app, monkeypatch, cut):
@@ -616,6 +630,11 @@ class TestInsideAnAgentsTerminal:
 
 class TestAltArrows:
     """The same four keys everywhere: up and down pick the agent, right opens it, left goes back."""
+
+    def test_scrolling_a_chat_does_nothing_in_the_list(self, app):
+        before = (app.selected, app.detail_scroll, app.follow)
+        press(app, LINE_DOWN, LINE_UP, LINE_UP)
+        assert (app.selected, app.detail_scroll, app.follow) == before
 
     def test_they_pick_and_open_an_agent_in_the_list(self, app):
         press(app, DOWN)
@@ -751,7 +770,7 @@ class TestReadOnlyChat:
         app.draw()
         assert "read only: Not in tmux." in app.screen.rows[1]
 
-    def test_shift_arrows_and_the_wheel_scroll_it_and_a_click_does_nothing(self, app, monkeypatch):
+    def test_alt_k_and_j_and_the_wheel_scroll_it_and_a_click_does_nothing(self, app, monkeypatch):
         app.daemon.lines = [[{"t": f"line {i}"}] for i in range(200)]
         press(app, DOWN, RIGHT)
         app.poll(force=True)
@@ -759,13 +778,25 @@ class TestReadOnlyChat:
         bottom = app.detail_scroll
         buttons = [curses.BUTTON4_PRESSED, curses.BUTTON4_PRESSED, curses.BUTTON5_PRESSED, curses.BUTTON1_PRESSED]
         monkeypatch.setattr(top.curses, "getmouse", lambda: (0, 10, 5, 0, buttons.pop(0)))
-        app.screen.keys = [curses.KEY_SR, curses.KEY_SR, curses.KEY_SF, *[curses.KEY_MOUSE] * 4]
+        app.screen.keys = [*"\x1bk\x1bk\x1bj", *[curses.KEY_MOUSE] * 4]  # held down, so they queue up
         where = []
         while app.screen.keys:
             if (key := app._key()) is not None:
                 app.handle(key)
             where.append(bottom - app.detail_scroll)
         assert where == [1, 2, 1, 4, 7, 4, 4]
+
+    def test_it_scrolls_after_a_full_screen_program(self, app, pane):
+        pane.frame = replace(pane.frame, alternate=True)
+        press(app, RIGHT)
+        app.draw()
+        app.daemon.lines = [[{"t": f"line {i}"}] for i in range(200)]
+        press(app, DOWN)
+        app.poll(force=True)
+        app.draw()
+        bottom = app.detail_scroll
+        press(app, LINE_UP)
+        assert app.detail_scroll == bottom - 1
 
     def test_it_opens_up_once_the_agent_has_a_terminal(self, app, pane):
         press(app, DOWN, RIGHT)

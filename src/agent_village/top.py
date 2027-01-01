@@ -51,10 +51,10 @@ ACTION_KEYS = (
     "a needs you  / find  n new  r rename  s stop  d dismiss  z sleeping  e subagents  m mute  u usage  q quit"
 )
 LIST_KEYS = "alt + ↑↓ select  → open chat  " + ACTION_KEYS
-CHAT_KEYS = "alt + ← list  ↑↓ other agent  " + ACTION_KEYS
+CHAT_KEYS = "alt + ← list  ↑↓ other agent  k/j scroll  " + ACTION_KEYS
 #: What the keys without alt do in an open chat: they are the agent's, except for scrolling.
-LIVE_KEYS = "shift+↑↓ PgUp/PgDn scroll  the rest goes to the agent    " + CHAT_KEYS
-SCROLLED_KEYS = "shift+↑↓ PgUp/PgDn scroll  type to return to now    " + CHAT_KEYS
+LIVE_KEYS = "PgUp/PgDn scroll  the rest goes to the agent    " + CHAT_KEYS
+SCROLLED_KEYS = "PgUp/PgDn scroll  type to return to now    " + CHAT_KEYS
 READ_ONLY_KEYS = "↑↓ PgUp/PgDn Home/End scroll    " + CHAT_KEYS
 #: Has the terminal mark pastes, so a pasted newline is text and not enter. "h" on, "l" off.
 BRACKETED_PASTE = "\x1b[?2004{}"
@@ -71,14 +71,13 @@ ECHO_S = 0.02
 ALT_UP, ALT_DOWN, ALT_RIGHT, ALT_LEFT = (b"\x1b[1;3" + arrow for arrow in (b"A", b"B", b"C", b"D"))
 #: What curses calls them.
 ALT_ARROW_NAMES = {b"kUP3": ALT_UP, b"kDN3": ALT_DOWN, b"kRIT3": ALT_RIGHT, b"kLFT3": ALT_LEFT}
-ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduqazem/")
-ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_SLASH = ALT_LETTERS
+ALT_LETTERS = tuple(b"\x1b" + bytes([c]) for c in b"nrsduqazemkj/")
+ALT_N, ALT_R, ALT_S, ALT_D, ALT_U, ALT_Q, ALT_A, ALT_Z, ALT_E, ALT_M, ALT_K, ALT_J, ALT_SLASH = ALT_LETTERS
 #: The ones a live chat keeps. There is nothing further right, so the agent gets that arrow.
-OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazem/])")
+OURS = re.compile(rb"\x1b(?:\[1;3[ABD]|[nrsduqazemkj/])")
 LEFTS = re.compile(rb"(?:\x1b[\[O]D)+")
 PAGE_UP, PAGE_DOWN = b"\x1b[5~", b"\x1b[6~"
-SHIFT_UP, SHIFT_DOWN = b"\x1b[1;2A", b"\x1b[1;2B"
-SCROLLS = re.compile(rb"(?:\x1b\[(?:[56]~|1;2[AB]))+")
+SCROLLS = re.compile(rb"(?:\x1b\[[56]~)+")
 #: A mouse event in a live chat, in the terminal's newer form or its older one, which counts from 32.
 MOUSE = re.compile(rb"\x1b\[(?:<(\d+);\d+;\d+[Mm]|M(.)..)", re.DOTALL)
 #: The start of one whose end has not arrived yet.
@@ -969,7 +968,8 @@ class Top:
         rest = ""
         self.screen.timeout(0)
         try:
-            while not rest.endswith("\x1b[201~"):
+            # Up to the letter and no further: the next key of one held down may be there already.
+            while b"\x1b" + rest.encode() not in ALT_LETTERS and not rest.endswith("\x1b[201~"):
                 if rest == "[200~":
                     self.screen.timeout(500)  # a long paste arrives in pieces
                 more = self.screen.get_wch()
@@ -1066,6 +1066,9 @@ class Top:
         elif key == ALT_M:
             self.muted = not self.muted
             self.note = "muted. alt+m turns the bell back on." if self.muted else "the bell is on."
+        elif key in (ALT_K, ALT_J):
+            if self.focus_detail:
+                self._wheel(-1 if key == ALT_K else 1, 1)
         elif key not in ALT_LETTERS:
             self._go(key)
         elif not agent:
@@ -1244,12 +1247,12 @@ class Top:
         match key:
             case "\n" | "\r" | curses.KEY_ENTER if (self.detail or {}).get("closed"):
                 self._resume()
-            case curses.KEY_UP | curses.KEY_SR:  # the second is shift+↑, as in a live chat
+            case curses.KEY_UP:
                 self._scroll_by(-1)
-            case curses.KEY_DOWN | curses.KEY_SF:
+            case curses.KEY_DOWN:
                 self._scroll_by(1)
             case _ if key in (WHEEL_UP, WHEEL_DOWN):
-                self._scroll_by(-NOTCH if key == WHEEL_UP else NOTCH)
+                self._wheel(-1 if key == WHEEL_UP else 1)
             case curses.KEY_PPAGE:
                 self._scroll_by(-self.detail_h)
             case curses.KEY_NPAGE:
@@ -1274,8 +1277,7 @@ class Top:
         ours = OURS.search(data)
         data, rest = (data[: ours.start()], data[ours.end() :]) if ours else (data, b"")
         if SCROLLS.fullmatch(data) and not self.alternate:
-            pages = data.count(PAGE_DOWN) - data.count(PAGE_UP)
-            self._scroll_by(pages * self.detail_h + data.count(SHIFT_DOWN) - data.count(SHIFT_UP))
+            self._scroll_by((data.count(PAGE_DOWN) - data.count(PAGE_UP)) * self.detail_h)
         elif LEFTS.fullmatch(data) and (frame := self.terminal.view()) and frame.at_empty_prompt():
             # Claude takes it as "move this session to the background", easily done by accident here.
             self.note = "alt+← goes back to the list. ← alone would move this session to the background."
@@ -1291,13 +1293,13 @@ class Top:
                 return self.type(rest)
         return True
 
-    def _wheel(self, notches: int) -> None:
-        """The mouse wheel over a live chat, up when negative."""
-        if self.alternate:
+    def _wheel(self, notches: int, lines: int = NOTCH) -> None:
+        """Scroll the open chat by some lines a notch, up when negative. A full-screen program does it by its own."""
+        if self.terminal and self.alternate:
             # shortcut: always over the middle, pass on where the mouse is once a program has two things to scroll.
             self.terminal.wheel(notches, self.screen.getmaxyx()[1] // 2, self.detail_h // 2)
         else:
-            self._scroll_by(notches * NOTCH)
+            self._scroll_by(notches * lines)
 
     def _scroll_by(self, lines: int) -> None:
         """Scroll the open chat. A live one's scrollback is read once, when leaving the newest output."""
